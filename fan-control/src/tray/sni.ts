@@ -101,20 +101,31 @@ interface MenuNode {
 }
 
 // com.canonical.dbusmenu over the MenuItem tree. Ids follow tree order, so they stay the same
-// while the structure does.
+// while the structure does. A new structure (a profile added or removed) gets ids never used
+// before: Plasma keeps the entry it made for an id and only updates some of its properties,
+// never whether it's a separator, so reusing ids would leave a separator where an item now is.
 class Menu extends Interface {
   revision = 1
   private nodes = new Map<number, MenuNode>([[0, { children: [] }]])
   private snapshot = ''
   private structure = ''
+  private firstId = 1 // of the current structure
+  private lastId = 0 // highest given out so far
 
   constructor() {
     super('com.canonical.dbusmenu')
   }
 
   setItems(items: MenuItem[]) {
+    const snapshot = JSON.stringify(items)
+    const changed = snapshot !== this.snapshot
+    const structure = changed
+      ? JSON.stringify(items, (key, value) => (key === 'label' || key === 'checked' || key === 'enabled' ? undefined : value))
+      : this.structure
+    const relayout = structure !== this.structure
+    if (relayout) this.firstId = this.lastId + 1
     const nodes = new Map<number, MenuNode>()
-    let next = 1
+    let next = this.firstId
     const add = (list: MenuItem[]): number[] =>
       list.map((item) => {
         const id = next++
@@ -122,17 +133,14 @@ class Menu extends Interface {
         return id
       })
     nodes.set(0, { children: add(items) })
+    this.lastId = Math.max(this.lastId, next - 1)
     // Always take the new nodes (fresh click handlers), but only tell the tray when
     // something it shows changed. LayoutUpdated covers the tree; Plasma keeps its cached
     // check and enabled states unless ItemsPropertiesUpdated says otherwise.
     this.nodes = nodes
-    const snapshot = JSON.stringify(items)
-    if (snapshot === this.snapshot) return
+    if (!changed) return
     this.snapshot = snapshot
-    const structure = JSON.stringify(items, (key, value) =>
-      key === 'label' || key === 'checked' || key === 'enabled' ? undefined : value,
-    )
-    if (structure !== this.structure) {
+    if (relayout) {
       this.structure = structure
       this.revision++
       this.LayoutUpdated()
