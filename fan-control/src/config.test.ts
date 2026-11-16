@@ -15,6 +15,7 @@ const {
   findProfile,
   saveGearLeds,
   saveProfileCurve,
+  saveProfiles,
   DEFAULT_GEARS,
   savedGearLeds,
   savedGears,
@@ -22,7 +23,7 @@ const {
   selectProfile,
 } = await import('./config')
 
-const saved = () => JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
+const saved = () => Bun.JSONC.parse(readFileSync(CONFIG_PATH, 'utf8')) as Record<string, unknown>
 const put = (config: unknown) => writeFileSync(CONFIG_PATH, JSON.stringify(config))
 
 beforeEach(() => rmSync(CONFIG_PATH, { force: true }))
@@ -141,4 +142,46 @@ test('saving another setting keeps the gear speeds', () => {
   selectProfile('Default')
   saveGearLeds(false)
   expect(saved().gears).toEqual({ '1': 1300 })
+})
+
+test('comments and trailing commas: read, and kept when settings are saved', () => {
+  const text = `{
+  // the one the fan follows
+  "profile": "Quiet",
+  "profiles": {
+    "Quiet": "62:1300,88:3000", // night
+    "Loud": "45:1800,70:4000",
+  },
+  /* gear 1 is the wake-up speed */
+  "gears": { "1": 1300 },
+}
+`
+  writeFileSync(CONFIG_PATH, text)
+  expect(savedProfiles().selected).toBe('Quiet')
+  expect(savedGears()).toEqual([1300, DEFAULT_GEARS[1], DEFAULT_GEARS[2], DEFAULT_GEARS[3]])
+  selectProfile('Loud') // tray
+  saveGearLeds(false) // tray
+  saveProfileCurve('Loud', parseCurve('45:1800,75:4000')) // --save
+  saveProfiles(
+    [
+      { name: 'Quiet', curve: '62:1300,88:3000', offDelay: 60 },
+      { name: 'Loud', curve: '45:1800,75:4000' },
+    ],
+    'Quiet',
+  ) // settings page
+  const out = readFileSync(CONFIG_PATH, 'utf8')
+  for (const comment of ['// the one the fan follows', '// night', '/* gear 1 is the wake-up speed */']) expect(out).toContain(comment)
+  expect(saved()).toEqual({
+    profile: 'Quiet',
+    profiles: { Quiet: { curve: '62:1300,88:3000', offDelay: 60 }, Loud: '45:1800,75:4000' },
+    gears: { '1': 1300 },
+    gearLeds: false,
+  })
+})
+
+test('a file that does not parse is reported, and not overwritten', () => {
+  writeFileSync(CONFIG_PATH, '{ "profile": "Quiet" "gearLeds": true }')
+  expect(() => savedProfiles()).toThrow('comments and trailing commas are fine')
+  expect(() => saveGearLeds(false)).toThrow()
+  expect(readFileSync(CONFIG_PATH, 'utf8')).toBe('{ "profile": "Quiet" "gearLeds": true }')
 })

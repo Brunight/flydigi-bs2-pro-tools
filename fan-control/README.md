@@ -86,18 +86,27 @@ A profile is a named curve, with its own delays if you want them. They're kept i
 `~/.config/flydigi-fan/config.json` (`$XDG_CONFIG_HOME` if set; `%APPDATA%\flydigi-fan\config.json`
 on Windows), with the one you chose, the tray's Gear LEDs setting and the [gear speeds](#gear-speeds):
 
-```json
+```jsonc
 {
   "profile": "Quiet",
   "profiles": {
-    "Quiet": { "curve": "62:1300,75:2000,88:3000", "downDelay": 30 },
+    "Quiet": { "curve": "62:1300,75:2000,88:3000", "downDelay": 30 }, // for the night
     "Balanced": "55:1300,65:2500,75:3200,85:4000",
-    "Performance": { "curve": "45:1800,60:3000,70:4000", "offDelay": 0 }
+    "Performance": { "curve": "45:1800,60:3000,70:4000", "offDelay": 0 },
   },
   "gearLeds": true,
-  "gears": { "1": 1300 }
+  /* gear 1 is also the speed it wakes at */
+  "gears": { "1": 1300 },
 }
 ```
+
+- It's JSON with comments: `//` and `/* */` comments and trailing commas are allowed (JSONC,
+  as in VS Code's settings). Other JSON5 syntax, like unquoted keys or single quotes, isn't.
+- Saving a setting (tray, `--profile`, `--save`, the settings page) changes only that value
+  in the file, so the comments and the layout stay. A changed value is written whole, with
+  any comments inside it: a profile edited on the settings page loses the comments within its
+  own `{ … }`, not the ones beside it. Renaming or reordering profiles, or adding one anywhere
+  but at the end, rewrites all of `profiles`, and the comments inside it go.
 
 - A profile is a curve string, or an object with `curve` and optionally `downDelay` and
   `offDelay` in seconds. Without them it uses `--down-delay` and `--off-delay`. The curve's last

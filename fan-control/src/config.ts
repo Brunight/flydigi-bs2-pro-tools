@@ -1,10 +1,13 @@
 // Settings in $XDG_CONFIG_HOME/flydigi-fan/config.json (~/.config by default, %APPDATA% on
-// Windows): the profiles and which one is chosen, and the gear LED setting from the tray, which
-// the cooler can't report back, and the gear speeds to write to the cooler. The running instance reloads it when it changes.
+// Windows): the profiles and which one is chosen, the gear LED setting from the tray, which the
+// cooler can't report back, and the gear speeds to write to the cooler. The running instance
+// reloads it when it changes. It may have comments and trailing commas (JSONC), which saving a
+// setting keeps (see ./jsonc).
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DEFAULT_CURVE, formatCurve, parseCurve, type Curve } from './curve'
+import { patchJsonc } from './jsonc'
 import { MAX_RPM, MIN_RPM } from './protocol'
 
 const configHome =
@@ -39,29 +42,35 @@ export interface Profiles {
   missing?: string // "profile" named one that isn't there, so selected is the first instead
 }
 
-function read(): Config {
-  let text: string
+function readText(): string | undefined {
   try {
-    text = readFileSync(CONFIG_PATH, 'utf8')
+    return readFileSync(CONFIG_PATH, 'utf8')
   } catch {
-    return {}
+    return undefined
   }
+}
+
+function read(text = readText()): Config {
+  if (text === undefined) return {}
   let config: unknown
   try {
-    config = JSON.parse(text)
+    config = Bun.JSONC.parse(text)
   } catch (err) {
-    throw new Error(`${CONFIG_PATH} isn't valid JSON: ${err instanceof Error ? err.message : err}`, { cause: err })
+    const why = err instanceof Error ? err.message : err
+    throw new Error(`${CONFIG_PATH} isn't valid JSON (comments and trailing commas are fine): ${why}`, { cause: err })
   }
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error(`${CONFIG_PATH} must hold a JSON object`)
   return config as Config
 }
 
-// Merges into what's there, so saving one setting keeps the others. An undefined value
-// removes its key.
+// Merges into what's there, so saving one setting keeps the others, and the comments. An
+// undefined value removes its key.
 function write(patch: Config) {
-  const config = { ...read(), ...patch }
+  const text = readText()
+  read(text) // a file that doesn't parse is reported as such, and left alone
   mkdirSync(dirname(CONFIG_PATH), { recursive: true })
-  writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n')
+  if (text === undefined) writeFileSync(CONFIG_PATH, JSON.stringify(patch, null, 2) + '\n')
+  else writeFileSync(CONFIG_PATH, patchJsonc(text, { ...patch }))
 }
 
 const PROFILE_KEYS = new Set(['curve', 'downDelay', 'offDelay'])
