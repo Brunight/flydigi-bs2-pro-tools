@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { claimPidFile } from './instance'
+import { claimPidFile, sameExe } from './instance'
 
 const dir = mkdtempSync(join(tmpdir(), 'flydigi-fan-'))
 process.env.XDG_RUNTIME_DIR = dir
@@ -27,4 +27,10 @@ test('claims, refuses a second claim while the holder runs, and releases', async
   expect(existsSync(path)).toBe(false)
   first!.release() // no longer its file: leaves nothing behind and doesn't throw
   rmSync(dir, { recursive: true })
+})
+
+test('a process started before a rebuild is still the same program', () => {
+  expect(sameExe('/opt/flydigi-fan (deleted)', '/opt/flydigi-fan')).toBe(true)
+  expect(sameExe('/opt/flydigi-fan', '/opt/flydigi-fan (deleted)')).toBe(true)
+  expect(sameExe('/usr/bin/firefox', '/opt/flydigi-fan')).toBe(false)
 })

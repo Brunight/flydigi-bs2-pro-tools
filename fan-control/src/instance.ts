@@ -9,6 +9,10 @@ export interface Instance {
   release(): void
 }
 
+// Whether two /proc/<pid>/exe links are the same program. Once a rebuild replaces the file, a
+// process started before it reads ".../flydigi-fan (deleted)", and is still this program.
+export const sameExe = (a: string, b: string) => a.replace(/ \(deleted\)$/, '') === b.replace(/ \(deleted\)$/, '')
+
 // A PID file, created exclusively. One left by a process that's gone, or by a different
 // program that got its PID, is replaced.
 export function claimPidFile(): Instance | undefined {
@@ -28,7 +32,8 @@ export function claimPidFile(): Instance | undefined {
       return false
     }
     const theirs = exe(pid)
-    return theirs === undefined || theirs === exe('self')
+    const ours = exe('self')
+    return theirs === undefined || ours === undefined || sameExe(theirs, ours)
   }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
