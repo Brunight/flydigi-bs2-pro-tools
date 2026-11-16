@@ -3,8 +3,23 @@
 import { parseArgs } from 'node:util'
 import { Cooler, message, sleep } from './cooler'
 import { spawn } from 'node:child_process'
-import { CONFIG_PATH, ensureConfig, saveCurve, saveGearLeds, savedCurve, savedGearLeds } from './config'
-import { DEFAULT_CURVE, parseCurve, rpmFor } from './curve'
+import { withoutOptions } from './args'
+import {
+  CONFIG_PATH,
+  DEFAULT_PROFILE,
+  configStamp,
+  ensureConfig,
+  findProfile,
+  saveGearLeds,
+  saveProfileCurve,
+  savedGearLeds,
+  savedProfiles,
+  selectProfile,
+  type Profile,
+  type Profiles,
+} from './config'
+import { sendRequest, takeRequest } from './control'
+import { DEFAULT_CURVE, formatCurve, parseCurve, rpmFor, type Curve } from './curve'
 import { claimInstance, type Instance } from './instance'
 import { openPath } from './open'
 import { powerSource } from './power'
@@ -20,17 +35,26 @@ disconnecting, and reconnects once it's warm again. On battery the laptop is tak
 the cooler: it leaves the cooler off and stops looking for it until mains power is back.
 Ctrl+C (or SIGTERM) turns the cooler off and disconnects.
 
-A tray icon shows where the temperature sits on the curve. Its menu switches between Smart
-(this curve) and the cooler's fixed gears, toggles the light strip and gear LEDs, forces the
-cooler off, lets it run on battery, opens the config file, restarts and quits.
+The curves are kept as named profiles in ${CONFIG_PATH},
+which it reloads when the file changes. A tray icon shows where the temperature sits on the
+curve. Its menu switches between the profiles and the cooler's fixed gears, toggles the light
+strip and gear LEDs, forces the cooler off, lets it run on battery, opens the config file,
+restarts and quits.
+
+Started while it's already running, with --profile or --save, it switches the running one to
+that profile and exits.
 
 Options:
-  --curve <t:rpm,...>   Temperature (°C) to RPM points, 1300–4000 RPM. Without it: the saved
-                        curve, else ${DEFAULT_CURVE}
-  --save                Save --curve to ${CONFIG_PATH}, then run
+  --profile <name>      Use this profile from the config file, and keep it chosen. Without it:
+                        the profile chosen last
+  --curve <t:rpm,...>   Temperature (°C) to RPM points, 1300–4000 RPM, for this run only. Without
+                        a config file the profile is ${DEFAULT_PROFILE}, ${DEFAULT_CURVE}
+  --save                Save --curve as the profile (--profile, else the chosen one), then use it
   --interval <s>        Seconds between temperature reads (default 2)
-  --down-delay <s>      Seconds the fan waits before slowing down (default 10)
-  --off-delay <s>       Seconds it has to stay below the curve before turning off (default 30)
+  --down-delay <s>      Seconds the fan waits before slowing down (default 10). A profile's
+                        own downDelay wins
+  --off-delay <s>       Seconds it has to stay below the curve before turning off (default 30).
+                        A profile's own offDelay wins
   --name <name>         Exact Bluetooth name of the cooler (default: anything like "FlyDigi BS2PRO")
   --cpu <path,...>      CPU temperature files in millidegrees, instead of auto-detection
   --gpu <path,...>      GPU temperature files in millidegrees, instead of auto-detection
@@ -49,9 +73,14 @@ const SCAN_SECONDS = 10
 const SHUTDOWN_TIMEOUT_MS = 8_000
 // Share of the tray ring shown at the lowest speed.
 const RING_MIN = 0.05
+// How often the config file and the request file are checked: a stat of each.
+const CONTROL_MS = 1_000
+// How long a second start waits for the running instance to take its request.
+const REQUEST_TIMEOUT_MS = 5_000
 
 const { values: args } = parseArgs({
   options: {
+    profile: { type: 'string' },
     curve: { type: 'string' },
     save: { type: 'boolean', default: false },
     interval: { type: 'string', default: '2' },
@@ -83,21 +112,54 @@ if (args.help) {
   process.exit(0)
 }
 
-let curve: ReturnType<typeof parseCurve> = []
+const profileNames = (profiles: Profiles) => profiles.list.map((p) => p.name).join(', ')
+const missingProfile = (profiles: Profiles) =>
+  profiles.missing && log(`No profile named "${profiles.missing}" in ${CONFIG_PATH}, using ${profiles.selected}`)
+
+let profiles: Profiles = { list: [], selected: DEFAULT_PROFILE }
+let custom: Curve | undefined // a --curve without --save, used until a profile is chosen
 let sensors: Awaited<ReturnType<typeof detectSensors>> = { cpu: [], gpu: [] }
 let gearLeds = true // saved, because the cooler can't report it
 let instance: Instance | undefined
 try {
   gearLeds = savedGearLeds()
   if (args.save && !args.curve) throw new Error('--save needs --curve')
-  curve = args.curve ? parseCurve(args.curve) : (savedCurve() ?? parseCurve(DEFAULT_CURVE))
-  if (args.save) {
-    saveCurve(curve)
-    log(`Saved the curve to ${CONFIG_PATH}`)
+  if (args.curve && args.profile && !args.save) throw new Error('--curve with --profile needs --save, which saves the curve as that profile')
+  const curveArg = args.curve ? parseCurve(args.curve) : undefined
+  profiles = savedProfiles()
+  if (curveArg && args.save) {
+    const name = args.profile ? (findProfile(profiles, args.profile)?.name ?? args.profile) : profiles.selected
+    saveProfileCurve(name, curveArg)
+    profiles = savedProfiles()
+    log(`Saved the curve as profile ${name} in ${CONFIG_PATH}`)
+  } else if (args.profile) {
+    const profile = findProfile(profiles, args.profile)
+    if (!profile) throw new Error(`No profile named "${args.profile}" in ${CONFIG_PATH}. Profiles: ${profileNames(profiles)}`)
+    selectProfile(profile.name)
+    profiles = { ...profiles, selected: profile.name, missing: undefined }
+  } else {
+    custom = curveArg
+    missingProfile(profiles)
   }
-  // After --save, so saving a curve still works while another instance runs.
+  // After saving, so a second start can still save a profile and switch the running one to it.
   instance = await claimInstance()
-  if (!instance) throw new Error('Already running. Quit it from its tray menu first, or use Restart there to apply a saved curve.')
+  if (!instance) {
+    if (!args.save && !args.profile) {
+      throw new Error(
+        args.curve
+          ? 'Already running. Add --save to save the curve as a profile and switch it to that.'
+          : 'Already running. Quit it from its tray menu first, or switch its profile with --profile.',
+      )
+    }
+    if (!(await sendRequest({ profile: profiles.selected }, REQUEST_TIMEOUT_MS))) {
+      throw new Error(
+        `Saved, but the running instance didn't switch within ${REQUEST_TIMEOUT_MS / 1000} s. ` +
+          'An older version only picks it up on Restart (tray menu).',
+      )
+    }
+    log(`Switched the running instance to profile ${profiles.selected}`)
+    process.exit(0)
+  }
   sensors = await detectSensors(args.cpu, args.gpu, log)
 } catch (err) {
   fail(message(err))
@@ -106,12 +168,36 @@ const intervalMs = Math.max(500, seconds(args.interval, 'interval'))
 const downDelayMs = seconds(args['down-delay'], 'down-delay')
 const offDelayMs = seconds(args['off-delay'], 'off-delay')
 const onMains = await powerSource()
-// Below the curve's first point, the cooler is off.
-const offBelow = curve[0][0]
 if (!sensors.cpu.length && !sensors.gpu.length) fail('No CPU or GPU temperature sensor found. Pass --cpu or --gpu.')
 log(`CPU sensor: ${sensors.cpu.map((s) => s.name).join(', ') || 'none'}`)
 log(`GPU sensor: ${sensors.gpu.map((s) => s.name).join(', ') || 'none'}`)
-log(`Curve: ${curve.map(([t, r]) => `${t}°C ${r}`).join(' → ')} RPM, off below ${offBelow}°C`)
+
+// The curve and delays in use: a profile's, or the --curve one (no name) with the flags' delays.
+interface Active {
+  name?: string
+  curve: Curve
+  downDelayMs: number
+  offDelayMs: number
+}
+const activeFor = (p: Profile): Active => ({
+  name: p.name,
+  curve: p.curve,
+  downDelayMs: p.downDelay === undefined ? downDelayMs : p.downDelay * 1000,
+  offDelayMs: p.offDelay === undefined ? offDelayMs : p.offDelay * 1000,
+})
+const describe = (a: Active) =>
+  `${a.name ? `Profile ${a.name}` : 'Custom curve'}: ${a.curve.map(([t, r]) => `${t}°C ${r}`).join(' → ')} RPM, ` +
+  `off below ${a.curve[0]![0]}°C`
+let active: Active = custom
+  ? { curve: custom, downDelayMs, offDelayMs }
+  : activeFor(findProfile(profiles, profiles.selected)!)
+// Below the curve's first point, the cooler is off.
+let offBelow = active.curve[0]![0]
+// The saved choice last seen in the file: only a change to it switches profiles on reload,
+// so editing a curve doesn't pull the fan out of a gear.
+let profileSeen = profiles.selected
+let configSeen = configStamp()
+log(describe(active))
 
 // Matches "FlyDigi BS2PRO" and similar unless a name is given.
 const wanted = args.name
@@ -130,10 +216,11 @@ let onBattery = false
 let runOnBattery = false // from the tray menu, never saved
 let reading: { cpu?: number; gpu?: number; temp?: number } = {}
 
-// Smart follows the curve; a gear hands the speed to the cooler. Always starts as Smart.
-type Mode = 'smart' | 1 | 2 | 3 | 4
+// 'curve' follows the active profile's curve; a gear hands the speed to the cooler. Always
+// starts on the curve: gears aren't saved.
+type Mode = 'curve' | 1 | 2 | 3 | 4
 const GEARS = [1, 2, 3, 4] as const
-let mode: Mode = 'smart'
+let mode: Mode = 'curve'
 let gearApplied: number | undefined // gear the cooler was last told
 let gearAppliedAt = 0
 let gearRpm: number[] | undefined // per gear, from the cooler
@@ -177,13 +264,90 @@ function supportedGear(gear: number) {
   return rpm === undefined || max === undefined || rpm <= max
 }
 
+const modeName = () => (mode === 'curve' ? (active.name ?? 'Custom curve') : `Gear ${mode}`)
+
 function setMode(next: Mode, why?: string) {
   if (next === mode) return
   mode = next
   applied = undefined
   gearApplied = undefined
   lowerSince = undefined
-  log(`Mode: ${next === 'smart' ? 'Smart' : `Gear ${next}`}${why ? ` (${why})` : ''}`)
+  log(`Mode: ${modeName()}${why ? ` (${why})` : ''}`)
+}
+
+// Takes effect at once: the new curve's speed is sent on the next tick, without the down delay.
+function setActive(next: Active) {
+  const same =
+    next.name === active.name &&
+    formatCurve(next.curve) === formatCurve(active.curve) &&
+    next.downDelayMs === active.downDelayMs &&
+    next.offDelayMs === active.offDelayMs
+  if (same) return
+  active = next
+  offBelow = next.curve[0]![0]
+  applied = undefined
+  lowerSince = undefined
+  log(describe(next))
+}
+
+// Whoever switches has already saved it as the chosen profile: the tray, a second start, or
+// an edit to the file.
+function switchProfile(profile: Profile) {
+  custom = undefined
+  profileSeen = profile.name
+  setActive(activeFor(profile))
+  setMode('curve')
+}
+
+// Edits to the file apply without a restart. A broken file is reported once and the settings
+// in use are kept.
+function reloadConfig() {
+  const stamp = configStamp()
+  if (stamp === configSeen) return false
+  configSeen = stamp
+  let next: Profiles
+  let leds: boolean
+  try {
+    next = savedProfiles()
+    leds = savedGearLeds()
+  } catch (err) {
+    log(`Config not reloaded: ${message(err)}`)
+    return false
+  }
+  profiles = next
+  missingProfile(next)
+  const chosen = findProfile(next, next.selected)!
+  if (next.selected !== profileSeen) switchProfile(chosen)
+  else if (active.name !== undefined) {
+    // The profile in use may have been edited, or removed: then the chosen one takes over,
+    // in whatever mode is on.
+    setActive(activeFor(findProfile(next, active.name) ?? chosen))
+  }
+  if (leds !== gearLeds) {
+    gearLeds = leds
+    log(`Gear LEDs: ${gearLeds ? 'on' : 'off'}`)
+    if (cooler.connected) cooler.setGearLeds(gearLeds).catch((err) => log(`Gear LEDs: ${message(err)}`))
+  }
+  return true // the menu lists the profiles, which may have changed
+}
+
+// A second start asking to switch profile (see ./control).
+function handleRequest() {
+  let request
+  try {
+    request = takeRequest()
+  } catch (err) {
+    log(message(err))
+    return false
+  }
+  if (!request) return false
+  const profile = findProfile(profiles, request.profile)
+  if (!profile) {
+    log(`Asked to switch to profile "${request.profile}", which isn't in ${CONFIG_PATH}`)
+    return false
+  }
+  switchProfile(profile)
+  return true
 }
 
 // The firmware clamps the speed to what the power supply allows; clamp here too so the
@@ -195,7 +359,7 @@ async function readSupply() {
   if (max !== maxRpm) log(`Power supply: ${SUPPLY_NAMES[level] ?? level}, max ${max} RPM`)
   maxRpm = max
   supplyLevel = level
-  if (mode !== 'smart' && !supportedGear(mode)) setMode('smart', `the power supply can't drive gear ${mode}`)
+  if (mode !== 'curve' && !supportedGear(mode)) setMode('curve', `the power supply can't drive gear ${mode}`)
 }
 
 async function tick() {
@@ -219,14 +383,14 @@ async function tick() {
   const temps = [cpu, gpu].filter((t) => t !== undefined)
   const temp = temps.length ? Math.max(...temps) : undefined
   // No reading at all: run flat out rather than guess.
-  const target = Math.min(temp === undefined ? MAX_RPM : rpmFor(curve, temp), maxRpm)
+  const target = Math.min(temp === undefined ? MAX_RPM : rpmFor(active.curve, temp), maxRpm)
   const now = Date.now()
   const cold = temp !== undefined && temp < offBelow
   reading = { cpu, gpu, temp }
   if (args.verbose) log(`CPU ${deg(cpu)}  GPU ${deg(gpu)}  target ${forceOff || cold ? 'off' : `${target} RPM`}`)
 
   if (forceOff) return off || powerOff(`CPU ${deg(cpu)}  GPU ${deg(gpu)}  force off, cooler off`)
-  if (mode !== 'smart') {
+  if (mode !== 'curve') {
     // A gear ignores the temperature, so it also wakes a cooler that was off for being cold.
     coldSince = undefined
     if (off) {
@@ -236,7 +400,7 @@ async function tick() {
   } else if (cold) {
     coldSince ??= now
     // At startup it goes off right away; while running, only once it has stayed cold.
-    if (!off && (!everOn || now - coldSince >= offDelayMs)) {
+    if (!off && (!everOn || now - coldSince >= active.offDelayMs)) {
       return powerOff(`CPU ${deg(cpu)}  GPU ${deg(gpu)}  < ${offBelow}°C, cooler off`)
     }
     if (off) return true
@@ -252,13 +416,13 @@ async function tick() {
   if (!cooler.connected && !(await connect())) return false
   // Connecting takes seconds; if the menu changed things meanwhile, start over with fresh state.
   if (stopping || forceOff || mode !== tickMode) return true
-  if (mode !== 'smart') return applyGear(mode, now)
+  if (mode !== 'curve') return applyGear(mode, now)
 
   // Speed up at once; slow down only once the lower target has held for the down delay.
   let rpm = target
   if (applied !== undefined && target < applied) {
     lowerSince ??= now
-    if (now - lowerSince < downDelayMs) rpm = applied
+    if (now - lowerSince < active.downDelayMs) rpm = applied
   } else lowerSince = undefined
   if (rpm === applied && now - appliedAt < REFRESH_MS) return true
 
@@ -283,21 +447,21 @@ async function tick() {
 async function applyGear(gear: number, now: number) {
   if (gearApplied === gear && now - gearAppliedAt < REFRESH_MS) return true
   if (now - gearAppliedAt >= REFRESH_MS) await readSupply()
-  if (mode !== gear) return true // readSupply fell back to Smart
+  if (mode !== gear) return true // readSupply fell back to the curve
   try {
     await cooler.selectGear(gear)
   } catch (err) {
     log(message(err))
     if (/too weak/.test(message(err))) {
       refusedGears.add(gear)
-      setMode('smart', 'gear refused')
+      setMode('curve', 'gear refused')
     }
     return true
   }
   if (gearApplied !== gear) log(`Gear ${gear}${gearRpm?.[gear - 1] ? ` → ${gearRpm[gear - 1]} RPM` : ''}`)
   gearApplied = gear
   gearAppliedAt = now
-  applied = undefined // Smart re-enters custom speed when chosen again
+  applied = undefined // the curve re-enters custom speed when chosen again
   everOn = true
   return true
 }
@@ -323,28 +487,28 @@ async function powerOff(why: string) {
 function updateTray() {
   if (!tray) return
   const { cpu, gpu, temp } = reading
-  const gearSpeed = mode === 'smart' ? undefined : gearRpm?.[mode - 1]
+  const gearSpeed = mode === 'curve' ? undefined : gearRpm?.[mode - 1]
   const status = forceOff
     ? 'Off (forced)'
     : onBattery && !runOnBattery
       ? 'Off: on battery'
     : off
-      ? `Off: below ${offBelow}°C`
+      ? `${modeName()} · off below ${offBelow}°C`
       : !cooler.connected
         ? 'Connecting…'
-        : mode !== 'smart'
+        : mode !== 'curve'
           ? `Gear ${mode}${gearSpeed ? ` · ${gearSpeed} RPM` : ''}`
           : applied !== undefined
-            ? `${applied} RPM`
+            ? `${modeName()} · ${applied} RPM`
             : 'Starting…'
   let fill: number
-  if (mode !== 'smart') {
+  if (mode !== 'curve') {
     // A gear has no curve: show its speed on the cooler's range instead.
     fill = gearSpeed ? (gearSpeed - MIN_RPM) / (MAX_RPM - MIN_RPM) : 0.5
   } else {
     // Where the temperature sits on the curve, from its first point to its last.
-    const first = curve[0]![0]
-    const last = curve[curve.length - 1]![0]
+    const first = active.curve[0]![0]
+    const last = active.curve[active.curve.length - 1]![0]
     fill = temp === undefined ? 1 : last > first ? (temp - first) / (last - first) : 1
   }
   // A running fan always shows a sliver of ring, even at the lowest speed.
@@ -375,9 +539,35 @@ function buildMenu(): MenuItem[] {
   return [
     {
       kind: 'submenu',
-      label: `Mode: ${mode === 'smart' ? 'Smart' : `Gear ${mode}`}`,
+      label: `Mode: ${modeName()}`,
       items: [
-        { kind: 'radio', label: 'Smart', checked: mode === 'smart', onClick: menuAction(() => setMode('smart')) },
+        // Only while a --curve without --save is in use: once a profile is chosen, it's gone.
+        ...(active.name === undefined
+          ? [
+              {
+                kind: 'radio',
+                label: 'Custom curve',
+                checked: mode === 'curve',
+                onClick: menuAction(() => setMode('curve')),
+              } satisfies MenuItem,
+            ]
+          : []),
+        ...profiles.list.map(
+          (profile): MenuItem => ({
+            kind: 'radio',
+            label: profile.name,
+            checked: mode === 'curve' && active.name === profile.name,
+            onClick: menuAction(() => {
+              try {
+                selectProfile(profile.name)
+              } catch (err) {
+                log(`Couldn't save the profile choice: ${message(err)}`)
+              }
+              switchProfile(profile)
+            }),
+          }),
+        ),
+        { kind: 'separator' },
         ...GEARS.map(
           (gear): MenuItem => ({
             kind: 'radio',
@@ -446,7 +636,7 @@ function buildMenu(): MenuItem[] {
       label: 'Open config file',
       onClick: () => {
         try {
-          ensureConfig(curve)
+          ensureConfig(profiles)
         } catch (err) {
           log(`Couldn't create ${CONFIG_PATH}: ${message(err)}`)
         }
@@ -489,11 +679,27 @@ async function run() {
 
 const loop = run()
 
+// Picks up edits to the config file and requests from a second start, while the loop may be
+// mid-tick (as menu clicks do).
+const control = setInterval(() => {
+  if (stopping) return
+  const reloaded = reloadConfig()
+  const switched = handleRequest()
+  if (reloaded || switched) {
+    updateTray()
+    wakeLoop()
+  }
+}, CONTROL_MS)
+
 // Same arguments as this run. In a compiled executable argv[1] is the embedded entry point
 // (/$bunfs/...), which execPath already is; from source it's the script, which bun needs.
+// --profile and --curve --save are already saved, and a --curve without --save is gone once a
+// profile is chosen: they're left out, so the new process starts on the profile chosen last.
 function relaunch() {
   const compiled = process.argv[1]?.startsWith('/$bunfs/') || process.argv[1]?.startsWith('B:/~BUN/')
-  const argv = process.argv.slice(compiled ? 2 : 1)
+  const given = process.argv.slice(2)
+  const kept = custom ? given : withoutOptions(given, { withValue: ['profile', 'curve'], flags: ['save'] })
+  const argv = [...(compiled ? [] : process.argv.slice(1, 2)), ...kept]
   const child = spawn(process.execPath, argv, { stdio: 'inherit', detached: true })
   child.unref()
   log(`Restarted as PID ${child.pid}`)
@@ -505,6 +711,7 @@ async function shutdown(signal: string, restart = false) {
     process.exit(1)
   }
   stopping = true
+  clearInterval(control)
   log(`${signal}: turning the cooler off… (again to force)`)
   wakeLoop()
   // A scan or connect in flight finishes first, so it can't open a link after we've left.

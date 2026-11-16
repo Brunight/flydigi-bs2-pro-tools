@@ -1,43 +1,116 @@
-import { expect, test } from 'bun:test'
+import { beforeEach, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { parseCurve } from './curve'
+import { DEFAULT_CURVE, parseCurve } from './curve'
 
-const dir = mkdtempSync(join(tmpdir(), 'flydigi-fan-'))
+// Shared with control.test.ts: the test files share one module cache, so ./config reads the
+// folder set by whichever imports it first.
+const dir = (process.env.FLYDIGI_TEST_HOME ??= mkdtempSync(join(tmpdir(), 'flydigi-fan-')))
 process.env.XDG_CONFIG_HOME = dir
-const { CONFIG_PATH, ensureConfig, saveCurve, saveGearLeds, savedCurve, savedGearLeds } = await import('./config')
+const {
+  CONFIG_PATH,
+  configStamp,
+  ensureConfig,
+  findProfile,
+  saveGearLeds,
+  saveProfileCurve,
+  savedGearLeds,
+  savedProfiles,
+  selectProfile,
+} = await import('./config')
 
-test('saves the curve under XDG_CONFIG_HOME and reads it back', () => {
+const saved = () => JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
+const put = (config: unknown) => writeFileSync(CONFIG_PATH, JSON.stringify(config))
+
+beforeEach(() => rmSync(CONFIG_PATH, { force: true }))
+
+test('without a file: a Default profile with the default curve', () => {
   expect(CONFIG_PATH).toBe(join(dir, 'flydigi-fan', 'config.json'))
-  expect(savedCurve()).toBeUndefined()
-  saveCurve(parseCurve('70:3000, 50:1300'))
-  expect(JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))).toEqual({ curve: '50:1300,70:3000' })
-  expect(savedCurve()).toEqual([
-    [50, 1300],
-    [70, 3000],
-  ])
+  expect(savedProfiles()).toEqual({
+    list: [{ name: 'Default', curve: parseCurve(DEFAULT_CURVE), downDelay: undefined, offDelay: undefined }],
+    selected: 'Default',
+    missing: undefined,
+  })
 })
 
-test('keeps the gear LED setting next to the curve', () => {
-  expect(savedGearLeds()).toBe(true) // default: the cooler's own default
+test('reads a config from before profiles as the Default profile', () => {
   saveGearLeds(false)
+  put({ curve: '50:1300,70:3000', gearLeds: false })
+  expect(savedProfiles().list.map((p) => [p.name, p.curve])).toEqual([['Default', parseCurve('50:1300,70:3000')]])
+})
+
+test('reads profiles in order, as curve strings or objects, and the chosen one', () => {
+  put({
+    profile: 'Loud',
+    profiles: { Quiet: { curve: '62:1300,85:3000', downDelay: 30 }, Loud: '45:2000,70:4000' },
+  })
+  const profiles = savedProfiles()
+  expect(profiles.list).toEqual([
+    { name: 'Quiet', curve: parseCurve('62:1300,85:3000'), downDelay: 30, offDelay: undefined },
+    { name: 'Loud', curve: parseCurve('45:2000,70:4000'), downDelay: undefined, offDelay: undefined },
+  ])
+  expect(profiles.selected).toBe('Loud')
+  expect(findProfile(profiles, 'quiet')?.name).toBe('Quiet')
+})
+
+test('an unknown chosen profile falls back to the first, and says so', () => {
+  put({ profile: 'Gone', profiles: { Quiet: '62:1300', Loud: '45:2000' } })
+  expect(savedProfiles()).toMatchObject({ selected: 'Quiet', missing: 'Gone' })
+})
+
+test('saving a curve moves an old config into profiles and keeps the rest', () => {
+  put({ curve: '50:1300,70:3000', gearLeds: false })
+  saveProfileCurve('Quiet', parseCurve('80:3000,60:1300'))
+  expect(saved()).toEqual({
+    gearLeds: false,
+    profile: 'Quiet',
+    profiles: { Default: '50:1300,70:3000', Quiet: { curve: '60:1300,80:3000' } },
+  })
+  // Into an existing profile: its delays stay.
+  put({ profiles: { Quiet: { curve: '60:1300', offDelay: 90 } } })
+  saveProfileCurve('Quiet', parseCurve('65:1300'))
+  expect(saved().profiles).toEqual({ Quiet: { curve: '65:1300', offDelay: 90 } })
+})
+
+test('choosing a profile and the gear LEDs keep the other settings', () => {
+  expect(savedGearLeds()).toBe(true) // default: the cooler's own default
+  put({ profiles: { Quiet: '62:1300', Loud: '45:2000' } })
+  selectProfile('Loud')
+  saveGearLeds(false)
+  expect(saved()).toEqual({ profiles: { Quiet: '62:1300', Loud: '45:2000' }, profile: 'Loud', gearLeds: false })
   expect(savedGearLeds()).toBe(false)
-  expect(JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))).toEqual({ curve: '50:1300,70:3000', gearLeds: false })
 })
 
 test('ensureConfig only writes a missing file', () => {
-  ensureConfig(parseCurve('60:2000'))
-  expect(savedCurve()).toEqual([
-    [50, 1300],
-    [70, 3000],
-  ])
-  rmSync(CONFIG_PATH)
-  ensureConfig(parseCurve('60:2000'))
-  expect(savedCurve()).toEqual([[60, 2000]])
+  const profiles = { list: [{ name: 'Default', curve: parseCurve('60:2000') }], selected: 'Default' }
+  ensureConfig(profiles)
+  expect(saved()).toEqual({ profile: 'Default', profiles: { Default: { curve: '60:2000' } } })
+  put({ profiles: { Quiet: '62:1300' } })
+  ensureConfig(profiles)
+  expect(saved()).toEqual({ profiles: { Quiet: '62:1300' } })
 })
 
-test('says which file is broken', () => {
-  writeFileSync(CONFIG_PATH, '{"curve": "50:99"}')
-  expect(() => savedCurve()).toThrow(CONFIG_PATH)
+test('the stamp changes when the file does', () => {
+  const none = configStamp()
+  put({ profiles: { Quiet: '62:1300' } })
+  const first = configStamp()
+  expect(first).not.toBe(none)
+  put({ profiles: { Quiet: '62:1300', Loud: '45:2000' } })
+  expect(configStamp()).not.toBe(first)
+})
+
+test('says which file and profile are broken', () => {
+  for (const [config, error] of [
+    [{ curve: '50:99' }, 'profile "Default": Curve RPM 99'],
+    [{ profiles: { Quiet: { curve: '60:1300', offdelay: 5 } } }, 'unknown setting "offdelay"'],
+    [{ profiles: { Quiet: { offDelay: 5 } } }, 'profile "Quiet" needs a "curve"'],
+    [{ profiles: { Quiet: { curve: '60:1300', downDelay: -1 } } }, '"downDelay" must be a number of seconds'],
+    [{ profiles: {} }, '"profiles" is empty'],
+    [{ curve: '60:1300', profiles: { Quiet: '62:1300' } }, 'both "curve" and "profiles"'],
+  ] as const) {
+    put(config)
+    expect(() => savedProfiles()).toThrow(CONFIG_PATH)
+    expect(() => savedProfiles()).toThrow(error)
+  }
 })

@@ -1,7 +1,8 @@
 # Flydigi cooler fan control
 
 A single executable that keeps the cooler connected over Bluetooth and sets its fan speed
-from the hotter of the CPU and GPU. Below the curve's first temperature (55 °C by default) it
+from the hotter of the CPU and GPU, following the curve of the [profile](#profiles) you chose.
+Below the curve's first temperature (55 °C by default) it
 turns the cooler off by disconnecting, and reconnects once it's warmer. On battery it leaves
 the cooler off and stops looking for it. A tray icon shows where the temperature sits on the curve. When it exits (Ctrl+C, SIGTERM, SIGHUP), it puts
 the cooler to sleep and disconnects.
@@ -20,7 +21,8 @@ bun install
 bun run build        # bun build --compile --aot --trim → dist/flydigi-fan (.exe on Windows)
 ```
 
-`bun run start` runs it from source without building. `bun test` covers the curve and frames.
+`bun run start` runs it from source without building. `bun test` covers the curve, frames,
+config file and switch requests.
 
 Build on the platform you're building for: `--aot` can't cross-compile. Each build only holds
 its own platform's code. `--compile --target` replaces `process.platform` with the target's
@@ -34,8 +36,10 @@ in between isn't folded through.
 
 ```sh
 ./dist/flydigi-fan
-./dist/flydigi-fan --curve 60:1300,70:2400,85:4000 --save   # save it, then run
-./dist/flydigi-fan                                          # uses the saved curve
+./dist/flydigi-fan --curve 60:1300,70:2400,85:4000 --save   # save it into the chosen profile, then run
+./dist/flydigi-fan --curve 62:1300,85:3000 --save --profile Quiet   # add or change a profile
+./dist/flydigi-fan --profile quiet                          # switch to it (the running one too)
+./dist/flydigi-fan                                          # uses the profile chosen last
 ./dist/flydigi-fan --help
 ```
 
@@ -63,32 +67,74 @@ started, which has exited. Running the task again then finds it already running 
 
 | Option | Default | |
 |---|---|---|
-| `--curve` | saved curve, else `55:1300,65:2500,75:3200,85:4000` | °C:RPM points, straight lines between them, 1300–4000 RPM. Below the first point the cooler is off |
-| `--save` | | Save `--curve` to `~/.config/flydigi-fan/config.json` (`$XDG_CONFIG_HOME` if set; `%APPDATA%\flydigi-fan\config.json` on Windows), then run. The tray's Gear LEDs setting is kept there too |
+| `--profile` | the one chosen last, else the first | Use this [profile](#profiles), and keep it chosen. Case doesn't matter. If it's already running, switches the running one and exits |
+| `--curve` | | °C:RPM points, straight lines between them, 1300–4000 RPM. Below the first point the cooler is off. Without `--save` it's for this run only, as "Custom curve" in the tray |
+| `--save` | | Save `--curve` as the profile named by `--profile` (added if new), else as the chosen one, and choose it. If it's already running, switches the running one and exits |
 | `--interval` | `2` | Seconds between reads |
-| `--down-delay` | `10` | Seconds a lower speed must hold before the fan slows down. Speeding up is immediate |
-| `--off-delay` | `30` | Seconds it has to stay below the curve before turning off |
+| `--down-delay` | `10` | Seconds a lower speed must hold before the fan slows down. Speeding up is immediate. A profile's `downDelay` wins |
+| `--off-delay` | `30` | Seconds it has to stay below the curve before turning off. A profile's `offDelay` wins |
 | `--name` / `COOLER_NAME` | anything like `FlyDigi BS2PRO` | Exact Bluetooth name |
 | `--cpu`, `--gpu` | auto | Comma-separated temperature files in millidegrees, like sysfs (any file works, on Windows too) |
 | `--verbose` | off | Print every reading |
 | `--no-tray` | | No tray icon |
+
+## Profiles
+
+A profile is a named curve, with its own delays if you want them. They're kept in
+`~/.config/flydigi-fan/config.json` (`$XDG_CONFIG_HOME` if set; `%APPDATA%\flydigi-fan\config.json`
+on Windows), with the one you chose and the tray's Gear LEDs setting:
+
+```json
+{
+  "profile": "Quiet",
+  "profiles": {
+    "Quiet": { "curve": "62:1300,75:2000,88:3000", "downDelay": 30 },
+    "Balanced": "55:1300,65:2500,75:3200,85:4000",
+    "Performance": { "curve": "45:1800,60:3000,70:4000", "offDelay": 0 }
+  },
+  "gearLeds": true
+}
+```
+
+- A profile is a curve string, or an object with `curve` and optionally `downDelay` and
+  `offDelay` in seconds. Without them it uses `--down-delay` and `--off-delay`. The curve's last
+  point is also its top speed, so a quiet profile caps the fan by ending low.
+- The tray lists them in the file's order. Without a config file there's one profile,
+  `Default`, with the default curve. A file from before profiles, with a top-level `curve`, reads
+  as `Default` with that curve, and moves into `profiles` the first time `--save` writes one.
+- The chosen profile is saved, whether you picked it in the tray, with `--profile` or with
+  `--save`. Gears aren't.
+- The running program checks the file every second and applies changes: a new curve for the
+  profile in use, a different `profile`, added or removed profiles, Gear LEDs. Editing a curve
+  doesn't leave a gear; changing `profile` does. A file that doesn't parse is reported once in
+  the log, and the settings in use are kept.
+- Switching profiles applies the new curve at once, without waiting for the down delay. A
+  profile whose first temperature is above the current one turns the cooler off after its
+  off delay, as with any cold spell.
+- `--profile` and `--save` work while it's already running: the second start saves the choice,
+  then leaves a `request.json` next to the config file. The running program takes it within a
+  second and deletes it, which tells the second start it switched. If nothing takes it within
+  5 s, the request is withdrawn and the second start says so. That's a file rather than a socket
+  or named pipe because on Windows the scheduled task runs elevated, and a normal shell can't
+  write to a pipe an elevated process creates.
 
 ## Tray icon
 
 A fan inside a ring. The ring fills clockwise from the curve's first temperature to its last
 (full), and shifts green → amber → red. While the fan runs there's always a short green arc,
 even at the lowest speed; the ring is empty only when the cooler is off. The fan is greyed out while the cooler is off
-or not connected. The tooltip shows the CPU and GPU temperatures and the speed.
+or not connected. The tooltip shows the CPU and GPU temperatures, the profile and the speed.
 
 In a gear mode the ring shows the gear's speed on the cooler's 1300–4000 RPM range instead.
 
 The menu (left or right click):
 
-- **Mode**: **Smart** follows the curve (the default at every start). **Gear 1–4** hand the
+- **Mode**: each profile, which follows its curve (the chosen one at every start), plus
+  **Custom curve** while a `--curve` without `--save` is in use. **Gear 1–4** hand the
   speed to the cooler's own gears, labelled with their RPM once connected. A gear ignores the
   temperature, so it also turns on a cooler that was off for being cold. Gears faster than the
   power supply allows (5 V: 2700 RPM, 9 V: 3300 RPM) are greyed out, and a gear the cooler
-  refuses falls back to Smart. The chosen gear is resent every 30 s, in case the cooler's
+  refuses falls back to the profile. The chosen gear is resent every 30 s, in case the cooler's
   button changed it.
 - **Light strip**: on or off. Its state is read from the cooler on connect.
 - **Gear LEDs**: on or off. The cooler can't report this one, so it's saved to
@@ -98,11 +144,13 @@ The menu (left or right click):
 - **Run on battery**: drives the cooler on battery too, for when the laptop is on the cooler
   without its charger.
 - **Open config file**: opens `config.json` in the default app, creating it with the
-  current curve if it doesn't exist. Edits apply on restart.
-- **Restart**: turns the cooler off, then starts the program again with the same options.
+  profiles in use if it doesn't exist. Saved edits apply within a second.
+- **Restart**: turns the cooler off, then starts the program again with the same options,
+  minus `--profile`, `--curve` and `--save`: those are already saved, so it starts on the profile
+  chosen last. A `--curve` without `--save` is kept until a profile is chosen.
 - **Quit**: same as Ctrl+C, turns the cooler off and exits.
 
-Not saved: the mode, Force off and Run on battery. Every start begins in Smart, with both
+Not saved: a gear, Force off and Run on battery. Every start begins on the chosen profile, with both
 unchecked.
 
 On Linux it's a StatusNotifierItem over D-Bus ([`dbus-next`](https://github.com/dbusjs/node-dbus-next)),
@@ -151,8 +199,8 @@ Both draw the same icon, in code (`src/tray/icon.ts`) as plain pixels.
 - **No readings**: runs the fan at full speed.
 - **Disconnects**: it reconnects on its own, retrying every 5 s.
 - **One instance**: two would fight over the cooler, so a second start says it's already
-  running and exits. `--save` still saves the curve first, and Restart in the running one's
-  tray applies it. On Windows it's a mutex in the session, held by the running instance and
+  running and exits. With `--profile` or `--save` it saves first and switches the running one
+  (see [Profiles](#profiles)). On Windows it's a mutex in the session, held by the running instance and
   freed if it crashes. On Linux it's a PID file in `$XDG_RUNTIME_DIR`, replaced when the
   process in it is gone. Restart releases it before starting the new process.
 - **Exit**: sets the lowest speed (1300 RPM), then auto standby to "when disconnected"
