@@ -262,6 +262,13 @@ async function connect() {
   refusedGears.clear()
   await cooler.wake().catch(() => {})
   gearRpm = (await cooler.gearSpeeds().catch(() => undefined)) ?? gearRpm
+  // In a gear, applyGear picks the gear right after, and turnOff parks it on the way out.
+  if (mode === 'curve') {
+    await cooler
+      .park()
+      .then((saved) => saved && log(`Saved gear 1${gearRpm?.[0] ? ` (${gearRpm[0]} RPM)` : ''} on the cooler, for when it wakes`))
+      .catch((err) => log(`Couldn't save gear 1 on the cooler: ${message(err)}`))
+  }
   await readSupply()
   stripOn = await cooler.strip().catch(() => undefined)
   await cooler.setGearLeds(gearLeds).catch((err) => log(`Gear LEDs: ${message(err)}`))

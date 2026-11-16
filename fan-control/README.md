@@ -228,10 +228,17 @@ Both draw the same icon, in code (`src/tray/icon.ts`) as plain pixels.
   (see [Profiles](#profiles)). On Windows it's a mutex in the session, held by the running instance and
   freed if it crashes. On Linux it's a PID file in `$XDG_RUNTIME_DIR`, replaced when the
   process in it is gone. Restart releases it before starting the new process.
-- **Exit**: sets the lowest speed (1300 RPM), then auto standby to "when disconnected"
-  (`0x0D 01`), which is saved on the cooler, then disconnects. The cooler wakes at the speed
-  it had when it went to sleep, and the laptop's Bluetooth stack can reconnect to it on boot
-  before this program starts, so this keeps that wake-up quiet. The cooler sleeps once no host is connected, so a USB host or
+- **Boot**: the laptop's Bluetooth stack reconnects to the cooler on boot, before anyone logs
+  in, and that wakes it. It wakes in the gear saved on the cooler, not at the last custom speed:
+  custom-speed mode ends when the last host disconnects. So on its first connect of each run,
+  it selects gear 1 (`0x08 01`), which is saved, before entering custom-speed mode. It does that
+  while connected rather than on exit, because at shutdown BlueZ is often gone before the
+  program gets to the cooler. Selecting a gear writes the cooler's flash, so it's once per run,
+  and again on the way out if a tray gear was used. A gear picked with the cooler's button
+  isn't noticed until the next run. Gear 1's speed is the cooler's own (the log shows it); set
+  it lower with "Set gear speed" in the debug dashboard.
+- **Exit**: selects gear 1 if a tray gear was used, then auto standby to "when disconnected"
+  (`0x0D 01`), which is saved on the cooler, then disconnects. The cooler sleeps once no host is connected, so a USB host or
   another Bluetooth connection keeps it running. Press Ctrl+C a second time to quit at once.
 
 ## Tested with

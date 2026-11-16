@@ -1,7 +1,7 @@
 // The Bluetooth link to the cooler, cut down from debug-dashboard/src/server/cooler.server.ts to what
 // fan control needs: connect, set a custom speed, put it to sleep on the way out.
 import { Bluetooth } from 'webbluetooth'
-import { CMD, FrameParser, MIN_RPM, NOTIFY_UUID, SERVICE_UUID, WRITE_UUID, frame, le16, u16, type Frame } from './protocol'
+import { CMD, FrameParser, NOTIFY_UUID, SERVICE_UUID, WRITE_UUID, frame, le16, u16, type Frame } from './protocol'
 
 // The firmware takes one frame per 5 ms and drops the rest silently, so leave headroom.
 const WRITE_GAP_MS = 30
@@ -11,6 +11,8 @@ const CONNECT_TIMEOUT_MS = 20_000
 // rejects writes with "In Progress" for a moment.
 const BUSY_RETRIES = 10
 const BUSY_RETRY_MS = 200
+// The gear saved on the cooler for when it wakes: the slowest.
+const PARK_GEAR = 1
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export const message = (err: unknown) => (err instanceof Error ? err.message : String(err))
@@ -31,6 +33,8 @@ export class Cooler {
   private queue: Promise<unknown> = Promise.resolve()
   // Callers waiting for a reply, per command, oldest first.
   private waiting = new Map<number, ((f: Frame) => void)[]>()
+  // Whether this run has saved PARK_GEAR on the cooler, and nothing has picked another gear since.
+  private parked = false
 
   constructor(
     private match: (name: string) => boolean,
@@ -99,6 +103,19 @@ export class Cooler {
     const reply = await this.request(CMD.selectGear, [gear])
     if (reply?.[0] === 5) throw new Error(`Gear ${gear} refused: the power supply is too weak`)
     if (reply?.[0] !== 1) throw new Error(reply ? `Gear ${gear} refused (status ${reply[0]})` : 'No reply to select gear')
+    this.parked = gear === PARK_GEAR
+  }
+
+  // The cooler wakes in its saved gear, not at the custom speed it had: custom-speed mode ends
+  // when the last host disconnects. The laptop's Bluetooth stack reconnects to it on boot, before
+  // this program runs, and wakes it, so save the slowest gear to keep that quiet. It has to happen
+  // while connected: at shutdown BlueZ is often gone before this program gets to turn the cooler
+  // off. Saving writes flash, so only once per run, and again after a gear was used.
+  // True if it saved it now.
+  async park() {
+    if (this.parked) return false
+    await this.selectGear(PARK_GEAR)
+    return true
   }
 
   // RPM of gears 1–4.
@@ -135,12 +152,11 @@ export class Cooler {
   // There is no off command. The cooler sleeps when its last host goes away while auto
   // standby is on, so: standby to "when disconnected", then drop the link. A USB host or
   // another Bluetooth connection (a paired laptop's HID link counts) keeps it awake.
-  // It wakes at the speed it had when it went to sleep (the laptop's Bluetooth stack can
-  // reconnect on boot, before this program runs), so drop to the lowest speed first to keep
-  // that quiet. Best effort: failing to slow it down mustn't stop it turning off.
+  // Parks it first (see park), in case a gear was used since. Best effort: failing that
+  // mustn't stop it turning off.
   async turnOff() {
     if (this.connected) {
-      await this.setSpeed(MIN_RPM).catch(() => {})
+      await this.park().catch(() => {})
       await this.request(CMD.standby, [1])
       await sleep(300) // let the setting land before the link goes
     }
