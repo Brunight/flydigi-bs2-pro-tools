@@ -101,6 +101,10 @@ const { values: args } = parseArgs({
 })
 
 const log = (text: string) => console.log(`${new Date().toLocaleTimeString()} ${text}`)
+// Read now, for Restart. On Linux, Bun reads it from /proc/self/exe on first use, and once a
+// rebuild has replaced the file that says ".../flydigi-fan (deleted)", which can't be started.
+// Read before that, it's the path, which then holds the new build.
+const EXEC_PATH = process.execPath
 const fail = (text: string): never => {
   console.error(text)
   process.exit(1)
@@ -751,14 +755,24 @@ const control = setInterval(() => {
 // --profile and --curve --save are already saved, and a --curve without --save is gone once a
 // profile is chosen: they're left out, so the new process starts on the profile chosen last.
 // So is --settings, or every Restart would open the page.
-function relaunch() {
+async function relaunch() {
   const compiled = process.argv[1]?.startsWith('/$bunfs/') || process.argv[1]?.startsWith('B:/~BUN/')
   const given = process.argv.slice(2)
   const kept = withoutOptions(given, custom ? { withValue: [], flags: ['settings'] } : { withValue: ['profile', 'curve'], flags: ['save', 'settings'] })
   const argv = [...(compiled ? [] : process.argv.slice(1, 2)), ...kept]
-  const child = spawn(process.execPath, argv, { stdio: 'inherit', detached: true })
+  const child = spawn(EXEC_PATH, argv, { stdio: 'inherit', detached: true })
+  // A failed spawn has no PID, and says why in an 'error' event right after.
+  if (child.pid === undefined) {
+    const why = await Promise.race([
+      new Promise<string>((resolve) => child.once('error', (err) => resolve(err.message))),
+      sleep(1_000).then(() => 'unknown error'),
+    ])
+    log(`Restart failed, couldn't start ${EXEC_PATH}: ${why}`)
+    return false
+  }
   child.unref()
   log(`Restarted as PID ${child.pid}`)
+  return true
 }
 
 async function shutdown(signal: string, restart = false) {
@@ -783,7 +797,7 @@ async function shutdown(signal: string, restart = false) {
   tray?.close()
   // Before relaunching, or the new process would find this one still running.
   instance?.release()
-  if (restart) relaunch()
+  if (restart && !(await relaunch())) process.exit(1)
   process.exit(0)
 }
 
