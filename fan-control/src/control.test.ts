@@ -12,8 +12,15 @@ test('a request is taken once, and the sender sees it was', async () => {
   expect(takeRequest()).toBeUndefined()
   const sent = sendRequest({ profile: 'Quiet' }, 2_000)
   await Bun.sleep(50)
-  expect(takeRequest()).toEqual({ profile: 'Quiet' })
+  expect(takeRequest()).toEqual({ profile: 'Quiet', settings: undefined })
   expect(takeRequest()).toBeUndefined()
+  expect(await sent).toBe(true)
+})
+
+test('a request can open the settings page instead', async () => {
+  const sent = sendRequest({ settings: true }, 2_000)
+  await Bun.sleep(50)
+  expect(takeRequest()).toEqual({ profile: undefined, settings: true })
   expect(await sent).toBe(true)
 })
 
@@ -25,7 +32,7 @@ test('a request nobody takes is withdrawn', async () => {
 test('a broken request is dropped', () => {
   mkdirSync(dirname(REQUEST_PATH), { recursive: true })
   writeFileSync(REQUEST_PATH, '{"mode": 2}')
-  expect(() => takeRequest()).toThrow('no profile')
+  expect(() => takeRequest()).toThrow('nothing to do')
   expect(existsSync(REQUEST_PATH)).toBe(false)
 })
 

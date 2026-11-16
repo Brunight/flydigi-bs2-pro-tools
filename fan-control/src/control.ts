@@ -1,4 +1,5 @@
-// Lets a second start switch the running instance: "flydigi-fan --profile Quiet" writes a
+// Lets a second start reach the running instance: "flydigi-fan --profile Quiet" (or
+// --settings, which opens the settings page) writes a
 // request next to the config file, and the running instance takes it within a second and
 // deletes it, which tells the sender it was done. A file rather than a socket or named pipe:
 // on Windows the instance usually runs elevated, and a pipe it creates can't be written to by
@@ -11,7 +12,8 @@ export const REQUEST_PATH = join(dirname(CONFIG_PATH), 'request.json')
 const POLL_MS = 100
 
 export interface Request {
-  profile: string
+  profile?: string // switch to it
+  settings?: boolean // open the settings page
 }
 
 // Resolves true once the running instance has taken the request. On timeout the request is
@@ -47,7 +49,7 @@ export function takeRequest(): Request | undefined {
   } catch {
     throw new Error(`Ignored a request that isn't valid JSON: ${text.trim()}`)
   }
-  const profile = (request as Partial<Request> | null)?.profile
-  if (typeof profile !== 'string') throw new Error(`Ignored a request with no profile: ${text.trim()}`)
-  return { profile }
+  const { profile, settings } = (request ?? {}) as Request
+  if (typeof profile !== 'string' && settings !== true) throw new Error(`Ignored a request with nothing to do: ${text.trim()}`)
+  return { profile: typeof profile === 'string' ? profile : undefined, settings: settings === true || undefined }
 }

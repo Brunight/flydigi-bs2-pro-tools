@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "dbus-next": "^0.10.2",
+    "preact": "^11.2.0",
     "webbluetooth": "^7.1.0"
   },
   "devDependencies": {

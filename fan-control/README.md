@@ -22,7 +22,7 @@ bun run build        # bun build --compile --aot --trim → dist/flydigi-fan (.e
 ```
 
 `bun run start` runs it from source without building. `bun test` covers the curve, frames,
-config file and switch requests.
+config file, switch requests and the settings page's server.
 
 Build on the platform you're building for: `--aot` can't cross-compile. Each build only holds
 its own platform's code. `--compile --target` replaces `process.platform` with the target's
@@ -39,6 +39,7 @@ in between isn't folded through.
 ./dist/flydigi-fan --curve 60:1300,70:2400,85:4000 --save   # save it into the chosen profile, then run
 ./dist/flydigi-fan --curve 62:1300,85:3000 --save --profile Quiet   # add or change a profile
 ./dist/flydigi-fan --profile quiet                          # switch to it (the running one too)
+./dist/flydigi-fan --settings                               # open the settings page (the running one's too)
 ./dist/flydigi-fan                                          # uses the profile chosen last
 ./dist/flydigi-fan --help
 ```
@@ -70,6 +71,7 @@ started, which has exited. Running the task again then finds it already running 
 | `--profile` | the one chosen last, else the first | Use this [profile](#profiles), and keep it chosen. Case doesn't matter. If it's already running, switches the running one and exits |
 | `--curve` | | °C:RPM points, straight lines between them, 1300–4000 RPM. Below the first point the cooler is off. Without `--save` it's for this run only, as "Custom curve" in the tray |
 | `--save` | | Save `--curve` as the profile named by `--profile` (added if new), else as the chosen one, and choose it. If it's already running, switches the running one and exits |
+| `--settings` | | Open the [settings page](#settings-page). If it's already running, opens the running one's and exits |
 | `--interval` | `2` | Seconds between reads |
 | `--down-delay` | `10` | Seconds a lower speed must hold before the fan slows down. Speeding up is immediate. A profile's `downDelay` wins |
 | `--off-delay` | `30` | Seconds it has to stay below the curve before turning off. A profile's `offDelay` wins |
@@ -118,6 +120,28 @@ on Windows), with the one you chose and the tray's Gear LEDs setting:
   or named pipe because on Windows the scheduled task runs elevated, and a normal shell can't
   write to a pipe an elevated process creates.
 
+## Settings page
+
+A web page for editing the profiles: a chart of each curve with points to drag, the same curve
+as text, both delays, adding, copying, renaming and deleting profiles, and choosing the one the
+fan follows. The current temperature is marked on the chart, with the speed that curve would
+give it. **Settings…** in the tray opens it, or `--settings` (which also reaches a running
+instance through the request file, so it works with `--no-tray`). The link is printed in the log
+too.
+
+- It saves to `config.json` with one Save, and the running program applies it the same way as
+  an edit by hand. If the file changed elsewhere meanwhile (tray, `--profile`, an editor), the
+  page says so and offers to reload or to save over it. Without unsaved edits it just reloads.
+- The server only runs while the page is in use. It starts on a random port when the page is
+  opened, and stops 2 minutes after the page last asked for anything (it asks every 2 s while
+  open). It's [Preact](https://preactjs.com) in `src/web/`, bundled into the executable by
+  `bun build --compile` through the HTML import in `src/web/server.ts`, about 45 KB. From
+  source, `bun run start` bundles it on the fly.
+- It listens on `127.0.0.1` only. Any web page in the browser can send requests there, and on
+  Windows the program runs elevated, so the API also wants: the random token in the link the
+  tray opens (new each time the server starts), a `Host` of exactly `127.0.0.1:<port>` against
+  DNS rebinding, and the page's own `Origin` for a save. There are no CORS headers.
+
 ## Tray icon
 
 A fan inside a ring. The ring fills clockwise from the curve's first temperature to its last
@@ -143,11 +167,12 @@ The menu (left or right click):
   temperature or mode.
 - **Run on battery**: drives the cooler on battery too, for when the laptop is on the cooler
   without its charger.
+- **Settings…**: opens the [settings page](#settings-page) in the browser.
 - **Open config file**: opens `config.json` in the default app, creating it with the
   profiles in use if it doesn't exist. Saved edits apply within a second.
 - **Restart**: turns the cooler off, then starts the program again with the same options,
-  minus `--profile`, `--curve` and `--save`: those are already saved, so it starts on the profile
-  chosen last. A `--curve` without `--save` is kept until a profile is chosen.
+  minus `--profile`, `--curve`, `--save` and `--settings`: the first three are already saved, so
+  it starts on the profile chosen last. A `--curve` without `--save` is kept until a profile is chosen.
 - **Quit**: same as Ctrl+C, turns the cooler off and exits.
 
 Not saved: a gear, Force off and Run on battery. Every start begins on the chosen profile, with both

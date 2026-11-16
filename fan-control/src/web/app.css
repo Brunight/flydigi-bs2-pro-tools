@@ -1,0 +1,305 @@
+:root {
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --text: #1c2026;
+  --muted: #667085;
+  --line: #d9dde3;
+  --grid: #eceef2;
+  --accent: #1f7ae0;
+  --accent-text: #ffffff;
+  --off: #eef0f3;
+  --live: #e0642c;
+  --danger: #c4372f;
+  --ok: #2f8f4e;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171b;
+    --panel: #1d2026;
+    --text: #e6e8eb;
+    --muted: #9aa3ae;
+    --line: #343941;
+    --grid: #272b31;
+    --accent: #5aa2f0;
+    --accent-text: #0e1116;
+    --off: #22262c;
+    --live: #f08a5a;
+    --danger: #ef6a62;
+    --ok: #5cc57f;
+    color-scheme: dark;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.45 system-ui, sans-serif;
+}
+
+header,
+main,
+footer {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 0 16px;
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 16px;
+  padding-top: 20px;
+  padding-bottom: 12px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.live {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.live.gone {
+  color: var(--danger);
+}
+
+main {
+  display: grid;
+  grid-template-columns: 200px 1fr;
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 640px) {
+  main {
+    grid-template-columns: 1fr;
+  }
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.profiles {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.profiles button.item {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: none;
+  color: inherit;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.profiles button.item:hover {
+  background: var(--grid);
+}
+
+.profiles button.item[aria-current='true'] {
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+.tag {
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+.editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+input[type='text'],
+input[type='number'] {
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
+input[type='number'] {
+  width: 5.5em;
+}
+
+input.name {
+  font-size: 17px;
+  font-weight: 600;
+  flex: 1;
+  min-width: 10em;
+}
+
+input.curve {
+  width: 100%;
+  font-family: ui-monospace, monospace;
+  font-size: 14px;
+}
+
+input.bad {
+  border-color: var(--danger);
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 6px 14px;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+button.danger {
+  color: var(--danger);
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.error {
+  color: var(--danger);
+}
+
+.saved {
+  color: var(--ok);
+}
+
+svg.chart {
+  display: block;
+  width: 100%;
+  height: auto;
+  touch-action: none;
+  user-select: none;
+}
+
+.chart .grid {
+  stroke: var(--grid);
+}
+
+.chart .axis {
+  fill: var(--muted);
+  font-size: 11px;
+}
+
+.chart .offzone {
+  fill: var(--off);
+}
+
+.chart .offlabel {
+  fill: var(--muted);
+  font-size: 12px;
+}
+
+.chart .line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.chart .point {
+  fill: var(--panel);
+  stroke: var(--accent);
+  stroke-width: 2.5;
+  cursor: grab;
+}
+
+.chart .point:focus-visible {
+  outline: none;
+  stroke-width: 4;
+}
+
+.chart .pointlabel {
+  fill: var(--text);
+  font-size: 11px;
+  text-anchor: middle;
+  pointer-events: none;
+}
+
+.chart .liveline {
+  stroke: var(--live);
+  stroke-dasharray: 4 3;
+}
+
+.chart .livedot {
+  fill: var(--live);
+}
+
+.chart .livelabel {
+  fill: var(--live);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+footer {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  padding-top: 12px;
+  padding-bottom: 16px;
+  background: linear-gradient(transparent, var(--bg) 30%);
+}
+
+footer .message {
+  margin-right: auto;
+}

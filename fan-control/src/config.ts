@@ -128,6 +128,27 @@ export function saveProfileCurve(name: string, curve: Curve) {
   write({ profile: name, profiles, curve: undefined })
 }
 
+// Replaces every profile and the choice, from the settings page. Checked like the file is.
+export function saveProfiles(profiles: { name: string; curve: string; downDelay?: number; offDelay?: number }[], selected: string) {
+  if (!profiles.length) throw new Error('Keep at least one profile')
+  const raw: Record<string, RawProfile> = {}
+  const seen = new Set<string>()
+  for (const edit of profiles) {
+    if (typeof edit?.name !== 'string') throw new Error('A profile needs a name')
+    const name = edit.name.trim()
+    if (seen.has(name.toLowerCase())) throw new Error(`Two profiles are called "${name}"`)
+    seen.add(name.toLowerCase())
+    const { curve, downDelay, offDelay } = parseProfile(name, { curve: edit.curve, downDelay: edit.downDelay, offDelay: edit.offDelay })
+    const text = formatCurve(curve)
+    raw[name] = downDelay === undefined && offDelay === undefined ? text : { curve: text, downDelay, offDelay }
+  }
+  const wanted = String(selected).trim()
+  const names = Object.keys(raw)
+  const chosen = names.find((n) => n === wanted) ?? names.find((n) => n.toLowerCase() === wanted.toLowerCase())
+  if (!chosen) throw new Error(`No profile called "${wanted}" to choose`)
+  write({ profile: chosen, profiles: raw, curve: undefined })
+}
+
 export function selectProfile(name: string) {
   write({ profile: name })
 }

@@ -13,12 +13,13 @@ import {
   saveGearLeds,
   saveProfileCurve,
   savedGearLeds,
+  saveProfiles,
   savedProfiles,
   selectProfile,
   type Profile,
   type Profiles,
 } from './config'
-import { sendRequest, takeRequest } from './control'
+import { sendRequest, takeRequest, type Request } from './control'
 import { DEFAULT_CURVE, formatCurve, parseCurve, rpmFor, type Curve } from './curve'
 import { claimInstance, type Instance } from './instance'
 import { openPath } from './open'
@@ -26,6 +27,8 @@ import { powerSource } from './power'
 import { MAX_RPM, MIN_RPM, SUPPLY_MAX_RPM, SUPPLY_NAMES } from './protocol'
 import { detectSensors, hottest } from './sensors'
 import { startTray, type MenuItem, type Tray } from './tray'
+import type { ConfigData } from './web/api'
+import { Conflict, settingsServer } from './web/server'
 
 const HELP = `Usage: flydigi-fan [options]
 
@@ -42,7 +45,7 @@ strip and gear LEDs, forces the cooler off, lets it run on battery, opens the co
 restarts and quits.
 
 Started while it's already running, with --profile or --save, it switches the running one to
-that profile and exits.
+that profile and exits; with --settings, it opens the running one's settings page.
 
 Options:
   --profile <name>      Use this profile from the config file, and keep it chosen. Without it:
@@ -50,6 +53,7 @@ Options:
   --curve <t:rpm,...>   Temperature (°C) to RPM points, 1300–4000 RPM, for this run only. Without
                         a config file the profile is ${DEFAULT_PROFILE}, ${DEFAULT_CURVE}
   --save                Save --curve as the profile (--profile, else the chosen one), then use it
+  --settings            Open the settings page, where the profiles and curves can be edited
   --interval <s>        Seconds between temperature reads (default 2)
   --down-delay <s>      Seconds the fan waits before slowing down (default 10). A profile's
                         own downDelay wins
@@ -83,6 +87,7 @@ const { values: args } = parseArgs({
     profile: { type: 'string' },
     curve: { type: 'string' },
     save: { type: 'boolean', default: false },
+    settings: { type: 'boolean', default: false },
     interval: { type: 'string', default: '2' },
     'down-delay': { type: 'string', default: '10' },
     'off-delay': { type: 'string', default: '30' },
@@ -144,20 +149,23 @@ try {
   // After saving, so a second start can still save a profile and switch the running one to it.
   instance = await claimInstance()
   if (!instance) {
-    if (!args.save && !args.profile) {
+    const switching = args.save || args.profile !== undefined
+    if (!switching && !args.settings) {
       throw new Error(
         args.curve
           ? 'Already running. Add --save to save the curve as a profile and switch it to that.'
-          : 'Already running. Quit it from its tray menu first, or switch its profile with --profile.',
+          : 'Already running. Quit it from its tray menu first, switch its profile with --profile, or open its --settings.',
       )
     }
-    if (!(await sendRequest({ profile: profiles.selected }, REQUEST_TIMEOUT_MS))) {
+    const request: Request = { profile: switching ? profiles.selected : undefined, settings: args.settings || undefined }
+    if (!(await sendRequest(request, REQUEST_TIMEOUT_MS))) {
       throw new Error(
-        `Saved, but the running instance didn't switch within ${REQUEST_TIMEOUT_MS / 1000} s. ` +
-          'An older version only picks it up on Restart (tray menu).',
+        `${switching ? 'Saved, but the' : 'The'} running instance didn't answer within ${REQUEST_TIMEOUT_MS / 1000} s. ` +
+          `An older version only picks ${switching ? 'it up on Restart (tray menu)' : 'up --settings once restarted'}.`,
       )
     }
-    log(`Switched the running instance to profile ${profiles.selected}`)
+    if (switching) log(`Switched the running instance to profile ${profiles.selected}`)
+    if (args.settings) log('Asked the running instance to open its settings page')
     process.exit(0)
   }
   sensors = await detectSensors(args.cpu, args.gpu, log)
@@ -341,6 +349,8 @@ function handleRequest() {
     return false
   }
   if (!request) return false
+  if (request.settings) openSettings()
+  if (request.profile === undefined) return false
   const profile = findProfile(profiles, request.profile)
   if (!profile) {
     log(`Asked to switch to profile "${request.profile}", which isn't in ${CONFIG_PATH}`)
@@ -348,6 +358,43 @@ function handleRequest() {
   }
   switchProfile(profile)
   return true
+}
+
+// The config file as the settings page edits it. The stamp is taken before reading, so an edit
+// in between shows up as a conflict rather than being lost.
+function configData(): ConfigData {
+  const stamp = configStamp()
+  const { list, selected } = savedProfiles()
+  return {
+    stamp,
+    selected,
+    profiles: list.map((p) => ({ name: p.name, curve: formatCurve(p.curve), downDelay: p.downDelay, offDelay: p.offDelay })),
+    defaults: { downDelay: downDelayMs / 1000, offDelay: offDelayMs / 1000 },
+  }
+}
+
+// The settings page edits the config file, and the reload above applies what it saves, the
+// same as an edit by hand.
+const settings = settingsServer(
+  {
+    live: () => ({ ...reading, status: statusText(), profile: mode === 'curve' ? active.name : undefined, stamp: configStamp() }),
+    config: configData,
+    save: (data) => {
+      if (data?.stamp !== configStamp()) throw new Conflict(`${CONFIG_PATH} changed since the page read it`)
+      if (!Array.isArray(data.profiles)) throw new Error('No profiles to save')
+      saveProfiles(data.profiles, data.selected)
+      if (reloadConfig()) {
+        updateTray()
+        wakeLoop()
+      }
+      return configData()
+    },
+  },
+  log,
+)
+
+function openSettings() {
+  openPath(settings.open(), log)
 }
 
 // The firmware clamps the speed to what the power supply allows; clamp here too so the
@@ -484,11 +531,10 @@ async function powerOff(why: string) {
   return true
 }
 
-function updateTray() {
-  if (!tray) return
-  const { cpu, gpu, temp } = reading
+// The tray tooltip's status, also shown on the settings page.
+function statusText() {
   const gearSpeed = mode === 'curve' ? undefined : gearRpm?.[mode - 1]
-  const status = forceOff
+  return forceOff
     ? 'Off (forced)'
     : onBattery && !runOnBattery
       ? 'Off: on battery'
@@ -501,6 +547,13 @@ function updateTray() {
           : applied !== undefined
             ? `${modeName()} · ${applied} RPM`
             : 'Starting…'
+}
+
+function updateTray() {
+  if (!tray) return
+  const { cpu, gpu, temp } = reading
+  const gearSpeed = mode === 'curve' ? undefined : gearRpm?.[mode - 1]
+  const status = statusText()
   let fill: number
   if (mode !== 'curve') {
     // A gear has no curve: show its speed on the cooler's range instead.
@@ -631,6 +684,7 @@ function buildMenu(): MenuItem[] {
       }),
     },
     { kind: 'separator' },
+    { kind: 'action', label: 'Settings…', onClick: openSettings },
     {
       kind: 'action',
       label: 'Open config file',
@@ -661,6 +715,7 @@ const pause = (ms: number) =>
 const tray: Tray | undefined = args['no-tray'] ? undefined : await startTray(log)
 // The first tick can spend seconds connecting; show the menu before that.
 updateTray()
+if (args.settings) openSettings()
 
 async function run() {
   while (!stopping) {
@@ -695,10 +750,11 @@ const control = setInterval(() => {
 // (/$bunfs/...), which execPath already is; from source it's the script, which bun needs.
 // --profile and --curve --save are already saved, and a --curve without --save is gone once a
 // profile is chosen: they're left out, so the new process starts on the profile chosen last.
+// So is --settings, or every Restart would open the page.
 function relaunch() {
   const compiled = process.argv[1]?.startsWith('/$bunfs/') || process.argv[1]?.startsWith('B:/~BUN/')
   const given = process.argv.slice(2)
-  const kept = custom ? given : withoutOptions(given, { withValue: ['profile', 'curve'], flags: ['save'] })
+  const kept = withoutOptions(given, custom ? { withValue: [], flags: ['settings'] } : { withValue: ['profile', 'curve'], flags: ['save', 'settings'] })
   const argv = [...(compiled ? [] : process.argv.slice(1, 2)), ...kept]
   const child = spawn(process.execPath, argv, { stdio: 'inherit', detached: true })
   child.unref()
@@ -712,6 +768,7 @@ async function shutdown(signal: string, restart = false) {
   }
   stopping = true
   clearInterval(control)
+  settings.stop()
   log(`${signal}: turning the cooler off… (again to force)`)
   wakeLoop()
   // A scan or connect in flight finishes first, so it can't open a link after we've left.
