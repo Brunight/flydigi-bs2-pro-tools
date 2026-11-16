@@ -13,9 +13,11 @@ import {
   saveGearLeds,
   saveProfileCurve,
   savedGearLeds,
+  savedGears,
   saveProfiles,
   savedProfiles,
   selectProfile,
+  type Gears,
   type Profile,
   type Profiles,
 } from './config'
@@ -24,7 +26,7 @@ import { DEFAULT_CURVE, formatCurve, parseCurve, rpmFor, type Curve } from './cu
 import { claimInstance, type Instance } from './instance'
 import { openPath } from './open'
 import { powerSource } from './power'
-import { MAX_RPM, MIN_RPM, SUPPLY_MAX_RPM, SUPPLY_NAMES } from './protocol'
+import { MAX_RPM, MIN_RPM, SUPPLY_MAX_GEAR, SUPPLY_MAX_RPM, SUPPLY_NAMES, lockedGears } from './protocol'
 import { detectSensors, hottest } from './sensors'
 import { startTray, type MenuItem, type Tray } from './tray'
 import type { ConfigData } from './web/api'
@@ -129,9 +131,11 @@ let profiles: Profiles = { list: [], selected: DEFAULT_PROFILE }
 let custom: Curve | undefined // a --curve without --save, used until a profile is chosen
 let sensors: Awaited<ReturnType<typeof detectSensors>> = { cpu: [], gpu: [] }
 let gearLeds = true // saved, because the cooler can't report it
+let gears: Gears | undefined // gear speeds to write to the cooler, from the config
 let instance: Instance | undefined
 try {
   gearLeds = savedGearLeds()
+  gears = savedGears()
   if (args.save && !args.curve) throw new Error('--save needs --curve')
   if (args.curve && args.profile && !args.save) throw new Error('--curve with --profile needs --save, which saves the curve as that profile')
   const curveArg = args.curve ? parseCurve(args.curve) : undefined
@@ -236,6 +240,7 @@ let mode: Mode = 'curve'
 let gearApplied: number | undefined // gear the cooler was last told
 let gearAppliedAt = 0
 let gearRpm: number[] | undefined // per gear, from the cooler
+let gearsTried: string | undefined // the gear speeds last written, so a cooler that won't take them isn't written again
 let supplyLevel: number | undefined
 const refusedGears = new Set<number>() // refused since connecting
 let stripOn: boolean | undefined // read from the cooler
@@ -262,25 +267,73 @@ async function connect() {
   refusedGears.clear()
   await cooler.wake().catch(() => {})
   gearRpm = (await cooler.gearSpeeds().catch(() => undefined)) ?? gearRpm
-  // In a gear, applyGear picks the gear right after, and turnOff parks it on the way out.
-  if (mode === 'curve') {
-    await cooler
-      .park()
-      .then((saved) => saved && log(`Saved gear 1${gearRpm?.[0] ? ` (${gearRpm[0]} RPM)` : ''} on the cooler, for when it wakes`))
-      .catch((err) => log(`Couldn't save gear 1 on the cooler: ${message(err)}`))
-  }
+  await syncGears()
+  await park()
   await readSupply()
   stripOn = await cooler.strip().catch(() => undefined)
   await cooler.setGearLeds(gearLeds).catch((err) => log(`Gear LEDs: ${message(err)}`))
   return true
 }
 
-// A gear is out when its speed is over what the power supply allows, or the cooler refused it.
+// In a gear, applyGear picks the gear right after, and turnOff parks it on the way out.
+async function park() {
+  if (mode !== 'curve') return
+  await cooler
+    .park()
+    .then((saved) => {
+      if (!saved) return
+      applied = undefined // selecting a gear left custom-speed mode
+      log(`Saved gear 1${gearRpm?.[0] ? ` (${gearRpm[0]} RPM)` : ''} on the cooler, for when it wakes`)
+    })
+    .catch((err) => log(`Couldn't save gear 1 on the cooler: ${message(err)}`))
+}
+
+// Writes the gears the config names where the cooler's speed differs, gear 4 first. Each is a
+// flash write and switches the cooler to that gear, so the speed or gear is sent again after.
+async function syncGears() {
+  const wanted = gears
+  const have = gearRpm
+  if (!wanted || !have) return
+  const key = JSON.stringify(wanted)
+  const changes = [4, 3, 2, 1].filter((gear) => wanted[gear - 1] !== have[gear - 1])
+  if (gearsTried === key || !changes.length) return
+  gearsTried = key
+  try {
+    for (const gear of changes) await cooler.setGearSpeed(gear, wanted[gear - 1]!)
+  } catch (err) {
+    log(`Gear speeds: ${message(err)}`)
+  }
+  applied = undefined
+  gearApplied = undefined
+  gearRpm = (await cooler.gearSpeeds().catch(() => undefined)) ?? have
+  log(`Gear speeds: ${gearRpm.join(' / ')} RPM`)
+  warnLockedGears()
+}
+
+const supplyName = () => SUPPLY_NAMES[supplyLevel ?? 0] ?? `supply level ${supplyLevel}`
+
+// The supply limits gears by number, not speed, so a gear can be slow enough for the supply
+// and still refused. Said once per supply and gear speeds.
+let lockedWarned: string | undefined
+function warnLockedGears() {
+  if (!gearRpm || !supplyLevel) return
+  const key = `${supplyLevel}:${gearRpm.join(',')}`
+  if (key === lockedWarned) return
+  lockedWarned = key
+  for (const gear of lockedGears(gearRpm, supplyLevel)) {
+    log(
+      `Warning: gear ${gear} is ${gearRpm[gear - 1]} RPM, which the ${supplyName()} supply can run, but the cooler doesn't ` +
+        `allow gear ${gear} on it. Put that speed on gear ${SUPPLY_MAX_GEAR[supplyLevel]} or lower to use it.`,
+    )
+  }
+}
+
+// A gear is out when the power supply doesn't allow it, or the cooler refused it. The firmware
+// goes by the gear, not its speed (see warnLockedGears). One faster than the supply can run is
+// still allowed, and runs at the supply's top speed.
 function supportedGear(gear: number) {
   if (refusedGears.has(gear)) return false
-  const rpm = gearRpm?.[gear - 1]
-  const max = supplyLevel ? SUPPLY_MAX_RPM[supplyLevel] : undefined
-  return rpm === undefined || max === undefined || rpm <= max
+  return gear <= (SUPPLY_MAX_GEAR[supplyLevel ?? 0] ?? 4)
 }
 
 const modeName = () => (mode === 'curve' ? (active.name ?? 'Custom curve') : `Gear ${mode}`)
@@ -326,9 +379,11 @@ function reloadConfig() {
   configSeen = stamp
   let next: Profiles
   let leds: boolean
+  let nextGears: Gears | undefined
   try {
     next = savedProfiles()
     leds = savedGearLeds()
+    nextGears = savedGears()
   } catch (err) {
     log(`Config not reloaded: ${message(err)}`)
     return false
@@ -346,6 +401,11 @@ function reloadConfig() {
     gearLeds = leds
     log(`Gear LEDs: ${gearLeds ? 'on' : 'off'}`)
     if (cooler.connected) cooler.setGearLeds(gearLeds).catch((err) => log(`Gear LEDs: ${message(err)}`))
+  }
+  // Written on the next tick, or on connect.
+  if (JSON.stringify(nextGears) !== JSON.stringify(gears)) {
+    gears = nextGears
+    gearsTried = undefined
   }
   return true // the menu lists the profiles, which may have changed
 }
@@ -417,7 +477,8 @@ async function readSupply() {
   if (max !== maxRpm) log(`Power supply: ${SUPPLY_NAMES[level] ?? level}, max ${max} RPM`)
   maxRpm = max
   supplyLevel = level
-  if (mode !== 'curve' && !supportedGear(mode)) setMode('curve', `the power supply can't drive gear ${mode}`)
+  warnLockedGears()
+  if (mode !== 'curve' && !supportedGear(mode)) setMode('curve', `the power supply doesn't allow gear ${mode}`)
 }
 
 async function tick() {
@@ -474,6 +535,9 @@ async function tick() {
   if (!cooler.connected && !(await connect())) return false
   // Connecting takes seconds; if the menu changed things meanwhile, start over with fresh state.
   if (stopping || forceOff || mode !== tickMode) return true
+  // Gear speeds changed in the config while connected.
+  await syncGears()
+  await park()
   if (mode !== 'curve') return applyGear(mode, now)
 
   // Speed up at once; slow down only once the lower target has held for the down delay.
@@ -596,9 +660,12 @@ function menuAction(fn: () => void) {
 }
 
 function buildMenu(): MenuItem[] {
+  // ⚠ on a gear the supply doesn't allow although it could run its speed (see warnLockedGears).
+  const locked = gearRpm && supplyLevel ? lockedGears(gearRpm, supplyLevel) : []
   const gearLabel = (gear: number) => {
     const rpm = gearRpm?.[gear - 1]
-    return rpm ? `Gear ${gear} · ${rpm} RPM` : `Gear ${gear}`
+    const label = rpm ? `Gear ${gear} · ${rpm} RPM` : `Gear ${gear}`
+    return locked.includes(gear) ? `⚠ ${label}` : label
   }
   return [
     {

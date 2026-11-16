@@ -118,6 +118,15 @@ export class Cooler {
     return true
   }
 
+  // Saved to flash at once. The firmware also leaves custom-speed mode and switches to that
+  // gear, so the caller sends its speed or gear again after, and parks again.
+  async setGearSpeed(gear: number, rpm: number) {
+    const reply = await this.request(CMD.setGearSpeed, [gear - 1, ...le16(rpm)])
+    this.parked = false
+    if (reply?.[0] !== 1) throw new Error(reply ? `Gear ${gear} speed refused (status ${reply[0]})` : 'No reply to set gear speed')
+    await sleep(100) // the flash write stalls the cooler; don't send the next frame right behind it
+  }
+
   // RPM of gears 1–4.
   async gearSpeeds(): Promise<number[] | undefined> {
     const p = await this.request(CMD.gearSpeeds)

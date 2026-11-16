@@ -17,6 +17,7 @@ export const CMD = {
   standby: 0x0d,
   selectGear: 0x08,
   setSpeed: 0x21,
+  setGearSpeed: 0x26,
   enterCustom: 0x23,
   gearSpeeds: 0x27,
   stripState: 0x45,
@@ -28,7 +29,18 @@ export const MIN_RPM = 1300
 export const MAX_RPM = 4000
 // Highest RPM per supply level (0x07 reply). 0 is "still detecting", so no limit yet.
 export const SUPPLY_MAX_RPM = [MAX_RPM, 2700, 3300, MAX_RPM]
+// Highest gear per supply level: the firmware refuses higher ones whatever their RPM (0x08
+// replies 05), so 9 V never gets gear 4. 0 is "still detecting".
+export const SUPPLY_MAX_GEAR = [4, 2, 3, 4]
 export const SUPPLY_NAMES = ['detecting', '5 V', '9 V', 'PD 20 V']
+
+// Gears the supply doesn't allow although their speed is within what it can run, like gear 4
+// at 3000 RPM on 9 V: that speed only works on a lower gear.
+export function lockedGears(gearRpm: number[], supplyLevel: number): number[] {
+  const maxGear = SUPPLY_MAX_GEAR[supplyLevel] ?? 4
+  const max = SUPPLY_MAX_RPM[supplyLevel] ?? MAX_RPM
+  return [1, 2, 3, 4].filter((gear) => gear > maxGear && gearRpm[gear - 1]! <= max)
+}
 
 // Erases the first flash sector and reboots into a bricked state. Never built, never sent.
 const CMD_ERASE_FIRMWARE = 0xdf

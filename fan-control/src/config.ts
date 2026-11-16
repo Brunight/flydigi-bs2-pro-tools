@@ -1,10 +1,11 @@
 // Settings in $XDG_CONFIG_HOME/flydigi-fan/config.json (~/.config by default, %APPDATA% on
 // Windows): the profiles and which one is chosen, and the gear LED setting from the tray, which
-// the cooler can't report back. The running instance reloads it when it changes.
+// the cooler can't report back, and the gear speeds to write to the cooler. The running instance reloads it when it changes.
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DEFAULT_CURVE, formatCurve, parseCurve, type Curve } from './curve'
+import { MAX_RPM, MIN_RPM } from './protocol'
 
 const configHome =
   process.env.XDG_CONFIG_HOME ||
@@ -22,6 +23,7 @@ interface Config {
   profiles?: Record<string, RawProfile>
   curve?: string // before profiles: read as the Default profile
   gearLeds?: boolean
+  gears?: unknown // "default", four RPMs, or gear number: RPM or "default"
 }
 
 export interface Profile {
@@ -159,6 +161,43 @@ export function savedGearLeds(): boolean {
 
 export function saveGearLeds(on: boolean) {
   write({ gearLeds: on })
+}
+
+// Gears 1–4 as the firmware sets them on a factory reset (flydigictl docs/FIRMWARE.md, 0x27).
+export const DEFAULT_GEARS = [1700, 2400, 3000, 3700]
+
+// The RPM to write for each of gears 1–4.
+export type Gears = number[]
+
+// "gears": the gears to change, like { "1": 1300, "3": 2800 }. Gears left out, or set to
+// "default", get their factory speed, so "default" or {} resets all four. A list sets gears 1–4
+// in order. Unset leaves the cooler's speeds as they are.
+export function savedGears(): Gears | undefined {
+  const raw = read().gears
+  if (raw === undefined) return undefined
+  if (raw === 'default') return [...DEFAULT_GEARS]
+  const bad = () =>
+    new Error(
+      `${CONFIG_PATH}: "gears" must be "default", four RPMs (${MIN_RPM}–${MAX_RPM}), or gears 1–4 each with an RPM or "default", ` +
+        `like { "1": 1300, "4": "default" }`,
+    )
+  if (Array.isArray(raw) && raw.length !== 4) throw bad()
+  // A list is gears 1–4 in order.
+  const entries = Array.isArray(raw)
+    ? raw.map((rpm, i) => [String(i + 1), rpm] as const)
+    : raw && typeof raw === 'object'
+      ? Object.entries(raw)
+      : undefined
+  if (!entries) throw bad()
+  const gears: Gears = [...DEFAULT_GEARS]
+  for (const [key, rpm] of entries) {
+    const i = ['1', '2', '3', '4'].indexOf(key)
+    if (i < 0) throw bad()
+    if (rpm === 'default') gears[i] = DEFAULT_GEARS[i]
+    else if (typeof rpm === 'number' && Number.isInteger(rpm) && rpm >= MIN_RPM && rpm <= MAX_RPM) gears[i] = rpm
+    else throw bad()
+  }
+  return gears
 }
 
 // So there's something to open: writes the profiles in use if the file doesn't exist yet.

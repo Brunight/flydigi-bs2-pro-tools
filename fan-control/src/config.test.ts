@@ -15,7 +15,9 @@ const {
   findProfile,
   saveGearLeds,
   saveProfileCurve,
+  DEFAULT_GEARS,
   savedGearLeds,
+  savedGears,
   savedProfiles,
   selectProfile,
 } = await import('./config')
@@ -113,4 +115,30 @@ test('says which file and profile are broken', () => {
     expect(() => savedProfiles()).toThrow(CONFIG_PATH)
     expect(() => savedProfiles()).toThrow(error)
   }
+})
+
+test('gear speeds: unset, a list, or some gears with the rest at factory speed', () => {
+  expect(savedGears()).toBeUndefined()
+  put({ gears: [1300, 1900, 2400, 3000] })
+  expect(savedGears()).toEqual([1300, 1900, 2400, 3000])
+  put({ gears: { '1': 1300, '4': 3000 } })
+  expect(savedGears()).toEqual([1300, DEFAULT_GEARS[1], DEFAULT_GEARS[2], 3000])
+  put({ gears: { '1': 'default', '3': 2800 } })
+  expect(savedGears()).toEqual([DEFAULT_GEARS[0], DEFAULT_GEARS[1], 2800, DEFAULT_GEARS[3]])
+  put({ gears: {} })
+  expect(savedGears()).toEqual(DEFAULT_GEARS)
+  put({ gears: 'default' })
+  expect(savedGears()).toEqual(DEFAULT_GEARS)
+  const invalid = [[1300, 1900, 2400], { '5': 1300 }, { '0': 1300 }, { '1': 1200 }, { '4': 4100 }, { '2': 1900.5 }, { '1': '1300' }, 'off']
+  for (const gears of invalid) {
+    put({ gears })
+    expect(() => savedGears()).toThrow('"gears" must be')
+  }
+})
+
+test('saving another setting keeps the gear speeds', () => {
+  put({ gears: { '1': 1300 } })
+  selectProfile('Default')
+  saveGearLeds(false)
+  expect(saved().gears).toEqual({ '1': 1300 })
 })

@@ -84,7 +84,7 @@ started, which has exited. Running the task again then finds it already running 
 
 A profile is a named curve, with its own delays if you want them. They're kept in
 `~/.config/flydigi-fan/config.json` (`$XDG_CONFIG_HOME` if set; `%APPDATA%\flydigi-fan\config.json`
-on Windows), with the one you chose and the tray's Gear LEDs setting:
+on Windows), with the one you chose, the tray's Gear LEDs setting and the [gear speeds](#gear-speeds):
 
 ```json
 {
@@ -94,7 +94,8 @@ on Windows), with the one you chose and the tray's Gear LEDs setting:
     "Balanced": "55:1300,65:2500,75:3200,85:4000",
     "Performance": { "curve": "45:1800,60:3000,70:4000", "offDelay": 0 }
   },
-  "gearLeds": true
+  "gearLeds": true,
+  "gears": { "1": 1300 }
 }
 ```
 
@@ -119,6 +120,34 @@ on Windows), with the one you chose and the tray's Gear LEDs setting:
   5 s, the request is withdrawn and the second start says so. That's a file rather than a socket
   or named pipe because on Windows the scheduled task runs elevated, and a normal shell can't
   write to a pipe an elevated process creates.
+
+## Gear speeds
+
+`gears` in `config.json` sets the RPM of some or all of the cooler's gears 1–4, the ones the
+tray's Gear modes and the cooler's button use. The cooler keeps them in its flash, so they stay
+after the program quits, and work without it. The factory speeds are 1700 / 2400 / 3000 / 3700
+(what a factory reset sets, according to the firmware).
+
+- `{ "1": 1300, "3": 2800 }`: gears 1 and 3 at those speeds, 1300–4000 RPM each. Gears left
+  out get their factory speed, so removing one from the list puts it back.
+- `[1300, 1900, 2400, 3000]`: all four, gears 1–4 in order. `"default"` works in either form,
+  for that gear's factory speed.
+- `"default"` or `{}`: all four back to the factory speeds.
+- Unset: the cooler's speeds are left as they are, whoever set them. Removing `gears` doesn't
+  put the factory speeds back, so set `"default"` first. This cooler came with gear 4 at 4000
+  rather than 3700: `{ "4": 4000 }`.
+
+The power supply limits which gears can be picked, whatever their speed: the firmware refuses
+gear 4 on 9 V and gears 3–4 on 5 V, and the tray greys them out. A gear faster than the supply
+can run (9 V: 3300 RPM, 5 V: 2700 RPM) is still allowed, and runs at that top speed. When a gear
+the supply doesn't allow is slow enough for it, like gear 4 at 3000 RPM on 9 V, the log warns
+that the speed belongs on a lower gear, and the tray marks that gear with a ⚠. A faster gear 3 is the way to more speed on 9 V.
+
+It compares them with the cooler's on connect, and when the file changes, and writes only the
+gears that differ. Each write goes to the cooler's flash and switches it to that gear, so it
+then saves gear 1 again for [waking](#how-it-works) and sends the speed again. The log shows the
+speeds the cooler ended up with. If the cooler doesn't take them, it doesn't try again until
+`gears` changes or the program restarts.
 
 ## Settings page
 
@@ -156,8 +185,10 @@ The menu (left or right click):
 - **Mode**: each profile, which follows its curve (the chosen one at every start), plus
   **Custom curve** while a `--curve` without `--save` is in use. **Gear 1–4** hand the
   speed to the cooler's own gears, labelled with their RPM once connected. A gear ignores the
-  temperature, so it also turns on a cooler that was off for being cold. Gears faster than the
-  power supply allows (5 V: 2700 RPM, 9 V: 3300 RPM) are greyed out, and a gear the cooler
+  temperature, so it also turns on a cooler that was off for being cold. Gears the power supply
+  doesn't allow are greyed out (gear 4 on 9 V, gears 3–4 on 5 V, whatever their speed; see
+  [Gear speeds](#gear-speeds)). One that's slow enough for the supply, like gear 4 at 3000 RPM
+  on 9 V, gets a ⚠: that speed only works on a lower gear. A gear the cooler
   refuses falls back to the profile. The chosen gear is resent every 30 s, in case the cooler's
   button changed it.
 - **Light strip**: on or off. Its state is read from the cooler on connect.
@@ -235,8 +266,8 @@ Both draw the same icon, in code (`src/tray/icon.ts`) as plain pixels.
   while connected rather than on exit, because at shutdown BlueZ is often gone before the
   program gets to the cooler. Selecting a gear writes the cooler's flash, so it's once per run,
   and again on the way out if a tray gear was used. A gear picked with the cooler's button
-  isn't noticed until the next run. Gear 1's speed is the cooler's own (the log shows it); set
-  it lower with "Set gear speed" in the debug dashboard.
+  isn't noticed until the next run. Gear 1's speed is the cooler's (the log shows it); [`gears`](#gear-speeds)
+  sets it.
 - **Exit**: selects gear 1 if a tray gear was used, then auto standby to "when disconnected"
   (`0x0D 01`), which is saved on the cooler, then disconnects. The cooler sleeps once no host is connected, so a USB host or
   another Bluetooth connection keeps it running. Press Ctrl+C a second time to quit at once.
