@@ -3,6 +3,7 @@
 import { parseArgs } from 'node:util'
 import { Cooler, message, sleep } from './cooler'
 import { spawn } from 'node:child_process'
+import { readdirSync } from 'node:fs'
 import { withoutOptions } from './args'
 import {
   CONFIG_PATH,
@@ -83,6 +84,11 @@ const RING_MIN = 0.05
 const CONTROL_MS = 1_000
 // How long a second start waits for the running instance to take its request.
 const REQUEST_TIMEOUT_MS = 5_000
+// The Bluetooth library leaks a D-Bus connection (3 sockets) on every scan. Past fd 1023 its
+// select() aborts the process (glibc's FD_SETSIZE check), so restart well before that: while
+// the cooler isn't connected, at the first limit; at the second, even if that turns it off.
+const RESTART_FDS = 512
+const RESTART_FDS_ANYWAY = 896
 
 const { values: args } = parseArgs({
   options: {
@@ -795,6 +801,24 @@ const tray: Tray | undefined = args['no-tray'] ? undefined : await startTray(log
 updateTray()
 if (args.settings) openSettings()
 
+// Open file descriptors, where /proc says (Linux). Undefined elsewhere.
+function openFds() {
+  try {
+    return readdirSync('/proc/self/fd').length
+  } catch {
+    return undefined
+  }
+}
+
+// Checked after each tick, so before the next scan. A restart now costs nothing while the cooler
+// is off or not yet found: the new process picks it up on its first tick.
+function leakedTooMuch() {
+  const fds = openFds()
+  if (fds === undefined || fds < (cooler.connected ? RESTART_FDS_ANYWAY : RESTART_FDS)) return false
+  log(`${fds} files open, leaked by the Bluetooth library: restarting`)
+  return true
+}
+
 async function run() {
   while (!stopping) {
     const started = Date.now()
@@ -806,6 +830,11 @@ async function run() {
     }
     updateTray()
     if (stopping) break
+    // shutdown() waits for this loop, so start it and leave.
+    if (leakedTooMuch()) {
+      void shutdown('Restart', true)
+      break
+    }
     await pause(ok ? Math.max(0, intervalMs - (Date.now() - started)) : RETRY_MS)
   }
 }
